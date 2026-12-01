@@ -68,7 +68,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 		<jakarta.transaction-api.version>2.0.1</jakarta.transaction-api.version>
 		<jakarta.enterprise.cdi-api.version>4.1.0</jakarta.enterprise.cdi-api.version>
 
-		<parsson.version>1.1.7</parsson.version>
+		<parsson.version>1.1.9</parsson.version>
 		<jsoup.version>1.23.2</jsoup.version>
 		<commons-pool2.version>2.12.1</commons-pool2.version>
 		<lettuce.version>7.6.0.RELEASE</lettuce.version>
