@@ -51,6 +51,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -208,10 +209,16 @@ public class CachedDaoTest {
 		@Override
 		public <B> B loadBean(Class<B> beanClass, Map<String, ?> idParams) {
 			loads.incrementAndGet();
+			final Object row;
 			if (beanClass.isInterface())
-				return viewRows.isEmpty() ? null : beanClass.cast(viewRows.get(0));
+				row = viewRows.isEmpty() ? null : viewRows.get(0);
+			else
+				row = rows.get(idParams.get("id"));
 
-			return beanClass.cast(rows.get(idParams.get("id")));
+			// as the real delegate does: a load never answers null
+			if (row == null)
+				throw new EntityNotFoundException("no row " + idParams);
+			return beanClass.cast(row);
 		}
 
 		@Override
@@ -222,23 +229,34 @@ public class CachedDaoTest {
 			return Collections.unmodifiableList(results);
 		}
 
+		/** Thrown by every single-row write, when set. */
+		private RuntimeException failure;
+
 		@Override
 		public void saveBean(Object bean) {
 			writes.add("save");
+			fail();
 			store(bean);
 		}
 
 		@Override
 		public void updateBean(Object bean) {
 			writes.add("update");
+			fail();
 			store(bean);
 		}
 
 		@Override
 		public void deleteBean(Object bean) {
 			writes.add("delete");
+			fail();
 			if (bean instanceof Bean row)
 				rows.remove(row.id);
+		}
+
+		private void fail() {
+			if (failure != null)
+				throw failure;
 		}
 
 		private final AtomicInteger existsReads = new AtomicInteger();
@@ -649,11 +667,20 @@ public class CachedDaoTest {
 				return refreshTtl;
 			}
 		};
-		dao = new CachedDao(delegate, sqlBuilder.builder(), transaction, transaction, () -> config);
+		dao = new CachedDao(delegate, sqlBuilder.builder(), CachedDaoTest::canonical, transaction, transaction, () -> config);
 	}
 
 	private static Map<String, Object> id(String id) {
 		return Map.of("id", id);
+	}
+
+	/**
+	 * Keys a load by {@code id} alone, standing in for
+	 * {@link IuSqlBuilderImpl#canonicalKey(Class, Map)}: the canonical form of
+	 * {@code "id"} is itself, and anything else has none.
+	 */
+	private static Map<String, Object> canonical(Class<?> type, Map<String, ?> params) {
+		return params.keySet().equals(Set.of("id")) ? new LinkedHashMap<>(params) : null;
 	}
 
 	@Test
@@ -762,7 +789,7 @@ public class CachedDaoTest {
 				return refreshTtl;
 			}
 		};
-		final var dao2 = new CachedDao(delegate2, sqlBuilder2.builder(), transaction, transaction, () -> config2);
+		final var dao2 = new CachedDao(delegate2, sqlBuilder2.builder(), CachedDaoTest::canonical, transaction, transaction, () -> config2);
 
 		delegate.rows.put("a", new Bean("a", "one"));
 		delegate2.rows.put("a", new Bean("a", "uno"));
@@ -803,7 +830,7 @@ public class CachedDaoTest {
 
 		dao.deleteBean(row);
 
-		assertEquals(null, dao.loadBean(Bean.class, id("a")));
+		assertThrows(EntityNotFoundException.class, () -> dao.loadBean(Bean.class, id("a")));
 		assertEquals(2, delegate.loads.get());
 	}
 
@@ -825,13 +852,13 @@ public class CachedDaoTest {
 
 		transaction.beginTransaction();
 		// read first, so its injection carries a mark older than the write below
-		dao.loadBean(Other.class, id("x"));
+		assertThrows(EntityNotFoundException.class, () -> dao.loadBean(Other.class, id("x")));
 		dao.updateBean(new Bean("a", "two"));
 		transaction.complete(Status.STATUS_COMMITTED);
 
 		// the write is newer than the read, but says nothing about the read's type,
 		// so the value the transaction paid for still reaches the cache
-		dao.loadBean(Other.class, id("x"));
+		assertThrows(EntityNotFoundException.class, () -> dao.loadBean(Other.class, id("x")));
 		assertEquals(1, delegate.loads.get(), "a write to one type discarded a read of another");
 	}
 
@@ -1477,7 +1504,7 @@ public class CachedDaoTest {
 
 	@Test
 	public void testNullConfigurationLeavesTheLayerInert() {
-		dao = new CachedDao(delegate, sqlBuilder.builder(), transaction, transaction, () -> null);
+		dao = new CachedDao(delegate, sqlBuilder.builder(), CachedDaoTest::canonical, transaction, transaction, () -> null);
 		delegate.rows.put("a", new Bean("a", "one"));
 
 		dao.loadBean(Bean.class, id("a"));
@@ -1501,5 +1528,170 @@ public class CachedDaoTest {
 		final var cached = dao.loadBean(Bean.class, id("a"));
 		assertEquals(cached, dao.loadBean(Bean.class, id("a")));
 		assertEquals(3, delegate.loads.get());
+	}
+
+	@Test
+	public void testAMissingRowIsCachedAsAbsentUntilAWriteCreatesIt() {
+		assertThrows(EntityNotFoundException.class, () -> dao.loadBean(Bean.class, id("a")));
+		assertThrows(EntityNotFoundException.class, () -> dao.loadBean(Bean.class, id("a")));
+		assertEquals(1, delegate.loads.get(), "absence was not cached");
+
+		final var created = new Bean("a", "one");
+		dao.saveBean(created);
+		assertEquals(created, dao.loadBean(Bean.class, id("a")));
+		assertEquals(1, delegate.loads.get(), "the created row was not republished over its absence");
+	}
+
+	@Test
+	public void testADeletedRowIsNotServedAfterItsDeletion() {
+		final var row = new Bean("a", "one");
+		delegate.rows.put("a", row);
+
+		// read and deleted in one transaction: the read is injected at commit, after
+		// the delete's own invalidation, and must not resurrect the row
+		transaction.beginTransaction();
+		final var read = dao.loadBean(Bean.class, id("a"));
+		dao.deleteBean(read);
+		transaction.complete(Status.STATUS_COMMITTED);
+
+		assertThrows(EntityNotFoundException.class, () -> dao.loadBean(Bean.class, id("a")));
+	}
+
+	@Test
+	public void testALoadByOtherThanTheKeyIsCachedAsAQueryAnyWriteDiscards() {
+		delegate.rows.put("a", new Bean("a", "one"));
+		final Map<String, Object> byValue = Map.of("id", "a", "value", "one");
+
+		assertEquals("a=one", dao.loadBean(Bean.class, byValue).toString());
+		assertEquals("a=one", dao.loadBean(Bean.class, byValue).toString());
+		assertEquals(1, delegate.queryReads.get(), "a load by other than the key was not cached");
+		assertEquals(0, delegate.loads.get());
+
+		// a write to any row of the type discards it, since the cache cannot tell
+		// which row it named
+		dao.updateBean(new Bean("b", "two"));
+		delegate.rows.remove("b");
+		assertEquals("a=one", dao.loadBean(Bean.class, byValue).toString());
+		assertEquals(2, delegate.queryReads.get(), "a write left a non-canonical load cached");
+	}
+
+	@Test
+	public void testALoadByOtherThanTheKeyFindingOtherThanOneRowFails() {
+		final Map<String, Object> byValue = Map.of("value", "x");
+		assertThrows(EntityNotFoundException.class, () -> dao.loadBean(Bean.class, byValue));
+
+		dao.clear(Bean.class);
+		delegate.rows.put("a", new Bean("a", "one"));
+		delegate.rows.put("b", new Bean("b", "two"));
+		assertThrows(NonUniqueResultException.class, () -> dao.loadBean(Bean.class, byValue));
+	}
+
+	@Test
+	public void testATransactionalLoadByOtherThanTheKeyPublishesItsRowAsALoad() {
+		delegate.rows.put("a", new Bean("a", "one"));
+		transaction.beginTransaction();
+		assertEquals("a=one", dao.loadBean(Bean.class, Map.of("id", "a", "value", "one")).toString());
+		transaction.complete(Status.STATUS_COMMITTED);
+
+		assertEquals("a=one", dao.loadBean(Bean.class, id("a")).toString());
+		assertEquals(1, delegate.loads.get(), "the row read was not published under its own key");
+	}
+
+	@Test
+	public void testAnObservedReadBypassesTheCacheAndRefreshesIt() {
+		delegate.rows.put("a", new Bean("a", "one"));
+		dao.loadBean(Bean.class, id("a"));
+		dao.searchBeans(Bean.class, Map.of(), false, 0);
+
+		delegate.rows.put("a", new Bean("a", "two"));
+		assertEquals("a=two", dao.loadBean(Bean.class, id("a"), true).toString());
+		assertEquals(1, dao.searchBeans(Bean.class, Map.of(), true, 0).size());
+		assertEquals(2, delegate.loads.get(), "an observed load was answered from the cache");
+		assertEquals(2, delegate.searches.get(), "an observed search was answered from the cache");
+
+		// and what it read now serves readers that do not observe
+		assertEquals("a=two", dao.loadBean(Bean.class, id("a")).toString());
+		assertEquals(2, delegate.loads.get());
+	}
+
+	@Test
+	public void testAnObservedLoadOfAMissingRowPublishesItsAbsence() {
+		assertThrows(EntityNotFoundException.class, () -> dao.loadBean(Bean.class, id("a"), true));
+		assertThrows(EntityNotFoundException.class, () -> dao.loadBean(Bean.class, id("a")));
+		assertEquals(1, delegate.loads.get());
+	}
+
+	@Test
+	public void testAnObservedLoadIsDelegatedWhenTheLayerIsInert() {
+		refreshTtl = null;
+		delegate.rows.put("a", new Bean("a", "one"));
+		assertEquals("a=one", dao.loadBean(Bean.class, id("a"), true).toString());
+		assertEquals(1, delegate.loads.get());
+	}
+
+	@Test
+	public void testARollbackOnlyTransactionIsTransactionalButPublishesNothing() {
+		final var one = new Bean("a", "one");
+		delegate.rows.put("a", one);
+		dao.loadBean(Bean.class, id("a"));
+		dao.searchBeans(Bean.class, Map.of(), false, 0);
+
+		transaction.status = Status.STATUS_MARKED_ROLLBACK;
+		// reads are delegated, not answered by the process-wide cache
+		dao.loadBean(Bean.class, id("a"));
+		assertEquals(2, delegate.loads.get());
+
+		// the doomed write discards what it was about at once, and republishes
+		// nothing; no work is buffered on the transaction
+		dao.saveBean(new Bean("a", "two"));
+		assertTrue(transaction.synchronizations.isEmpty(), "a rollback-only transaction buffered work");
+		assertTrue(transaction.resources.isEmpty(), "a rollback-only transaction buffered work");
+
+		// rolled back: the row is as it was, and is read again rather than served
+		// from the write
+		transaction.status = Status.STATUS_NO_TRANSACTION;
+		delegate.rows.put("a", one);
+		assertEquals(one, dao.loadBean(Bean.class, id("a")));
+		assertEquals(3, delegate.loads.get(), "a rollback-only write was published");
+		dao.searchBeans(Bean.class, Map.of(), false, 0);
+		assertEquals(2, delegate.searches.get(), "a rollback-only write did not invalidate");
+	}
+
+	@Test
+	public void testAFailedWriteDiscardsWhatItWasAboutAtOnce() {
+		delegate.rows.put("a", new Bean("a", "one"));
+		final var read = dao.loadBean(Bean.class, id("a"));
+
+		// deleted elsewhere; the cached row leads the caller to attempt a delete
+		delegate.rows.remove("a");
+		delegate.failure = new EntityNotFoundException("gone");
+		transaction.beginTransaction();
+		assertThrows(EntityNotFoundException.class, () -> dao.deleteBean(read));
+		assertTrue(transaction.synchronizations.isEmpty(), "a failed write was buffered for commit");
+		transaction.complete(Status.STATUS_ROLLEDBACK);
+
+		assertThrows(EntityNotFoundException.class, () -> dao.loadBean(Bean.class, id("a")));
+		assertEquals(2, delegate.loads.get(), "a failed write left the stale row cached");
+	}
+
+	@Test
+	public void testAFailedWriteWithNoResolvableKeyDiscardsEveryLoadOfItsType() {
+		delegate.rows.put("a", new Bean("a", "one"));
+		dao.loadBean(Bean.class, id("a"));
+
+		sqlBuilder.keyless = true;
+		delegate.failure = new IllegalStateException("failed");
+		assertThrows(IllegalStateException.class, () -> dao.updateBean(new Bean("a", "two")));
+
+		dao.loadBean(Bean.class, id("a"));
+		assertEquals(2, delegate.loads.get());
+	}
+
+	@Test
+	public void testAFailedWriteIsPassedThroughWhenTheLayerIsInert() {
+		refreshTtl = null;
+		sqlBuilder.forbidden = true;
+		delegate.failure = new IllegalStateException("failed");
+		assertThrows(IllegalStateException.class, () -> dao.saveBean(new Bean("a", "one")));
 	}
 }

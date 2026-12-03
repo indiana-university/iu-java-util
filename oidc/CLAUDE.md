@@ -84,7 +84,7 @@ Errors follow OAuth 2.0 rather than one convention. The authorization endpoint r
 
 The completed grant is not what the code names. `GrantStore` signs and encrypts it, files it under a digest of the reference, and hands back the content encryption key as the opaque reference — so the store holds nothing it can read, and presenting a reference spends it.
 
-A refresh must authenticate the way the code was redeemed. `OidcGrant.getTokenEndpointAuthMethod()` records it, answered at redemption through a view over the read-only grant (`OidcTokenEndpoint.authenticatedBy`) and carried through every rotation because a refresh token is filed from the grant it redeemed. A grant recording no method is refused. This is what keeps a confidential line from being continued with no credential through an endpoint that also registers a public record.
+A refresh must authenticate the way the code was redeemed. `OidcGrant.getTokenEndpointAuthMethod()` records it, answered at redemption through a view over the read-only grant (`OidcTokenEndpoint.authenticatedBy`) and carried through every rotation because a refresh token is filed from the grant it redeemed. A grant recording no method is refused. This is what keeps a confidential line from being continued with no credential once its registration is moved to public. A client registering both a keyed and a keyless authorization record, on one endpoint or across several, is refused outright by `ClientAuthenticator.requireUnmixed` at both the authorization and token endpoints: the keyless record would otherwise accept a bare request from a client registered to present a secret.
 
 ### Impersonation is RFC 8693 token exchange, at the token endpoint
 

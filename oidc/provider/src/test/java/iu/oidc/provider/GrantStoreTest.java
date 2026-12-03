@@ -36,11 +36,13 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.net.URI;
 import java.time.Duration;
+import java.util.List;
 import java.util.logging.Level;
 
 import org.junit.jupiter.api.Test;
@@ -96,7 +98,11 @@ public class GrantStoreTest {
 		// family and says so; the tests that do give one expect the record instead
 		IuTestLogger.allow(GrantStore.class.getName(), Level.FINE, "grant-nofamily:.*");
 
-		return store.take(type, ISSUER, issuerKey, reference, TTL);
+		return store.take(type, ISSUER, kid -> {
+			// selected by the kid the signature names, which the issuer key carries
+			assertEquals(issuerKey.getKeyId(), kid);
+			return issuerKey;
+		}, reference, TTL);
 	}
 
 	@Test
@@ -180,7 +186,7 @@ public class GrantStoreTest {
 				IllegalArgumentException.class);
 		IuTestLogger.allow("iu.crypt", Level.FINE);
 		assertThrows(IuBadRequestException.class,
-				() -> store.take(GrantStore.CODE, ISSUER, elsewhere, reference, TTL));
+				() -> store.take(GrantStore.CODE, ISSUER, kid -> elsewhere, reference, TTL));
 
 		IuTestLogger.expect(GrantStore.class.getName(), Level.WARNING, "grant-reject:replayed:grant\\+jwt");
 		assertEquals("invalid_grant; Replayed grant+jwt reference",
@@ -226,6 +232,54 @@ public class GrantStoreTest {
 	}
 
 	@Test
+	void testAnUnknownReferenceLeavesNothingBehind() {
+		// a guess resolves to nothing, so there is no reference whose replay a
+		// tombstone could reveal; keeping one would let anyone grow the store
+		final var guess = IuText.base64Url(new byte[32]);
+		IuTestLogger.expect(GrantStore.class.getName(), Level.INFO, "grant-reject:unknown:grant\\+jwt");
+		assertEquals("invalid_grant; Unknown or expired grant+jwt reference",
+				assertThrows(IuBadRequestException.class, () -> take(GrantStore.CODE, guess)).getMessage());
+		assertTrue(data.entries.isEmpty());
+
+		// and so a second guess at the same key is still unknown, not a replay
+		IuTestLogger.expect(GrantStore.class.getName(), Level.INFO, "grant-reject:unknown:grant\\+jwt");
+		assertEquals("invalid_grant; Unknown or expired grant+jwt reference",
+				assertThrows(IuBadRequestException.class, () -> take(GrantStore.CODE, guess)).getMessage());
+		assertTrue(data.entries.isEmpty());
+	}
+
+	@Test
+	void testAReferenceVerifiesByTheKeyItNames() {
+		// a rotation puts a new key first; what the old one signed still verifies
+		// while it remains configured, because the key is chosen by kid
+		final var rotated = WebKey.builder(Algorithm.ES256).keyId(IdGenerator.generateId()).ephemeral().build();
+		final var reference = put(GrantStore.CODE, grant("someone"));
+
+		IuTestLogger.allow("iu.crypt", Level.FINE);
+		IuTestLogger.allow(GrantStore.class.getName(), Level.FINE, "grant-nofamily:.*");
+		final var keys = List.of(rotated, issuerKey);
+		assertEquals("someone", store.take(GrantStore.CODE, ISSUER, kid -> {
+			for (final var key : keys)
+				if (key.getKeyId().equals(kid))
+					return key;
+			throw new IllegalStateException();
+		}, reference, TTL).getPrincipalName());
+	}
+
+	@Test
+	void testAReferenceNamingAnUnconfiguredKeyIsUnverified() {
+		final var reference = put(GrantStore.CODE, grant("someone"));
+
+		IuTestLogger.allow("iu.crypt", Level.FINE);
+		IuTestLogger.expect(GrantStore.class.getName(), Level.WARNING, "grant-reject:unverified:grant\\+jwt",
+				IllegalStateException.class);
+		assertEquals("invalid_grant; Unverified grant+jwt reference", assertThrows(IuBadRequestException.class,
+				() -> store.take(GrantStore.CODE, ISSUER, kid -> {
+					throw new IllegalStateException("No issuer signing key " + kid);
+				}, reference, TTL)).getMessage());
+	}
+
+	@Test
 	void testAMissingReferenceIsRefused() {
 		IuTestLogger.expect(GrantStore.class.getName(), Level.INFO, "grant-reject:malformed:grant\\+jwt",
 				NullPointerException.class);
@@ -252,13 +306,13 @@ public class GrantStoreTest {
 				IllegalArgumentException.class);
 		IuTestLogger.allow("iu.crypt", Level.FINE);
 		assertEquals("invalid_grant; Unverified grant+jwt reference", assertThrows(IuBadRequestException.class,
-				() -> store.take(GrantStore.CODE, ISSUER, elsewhere, reference, TTL)).getMessage());
+				() -> store.take(GrantStore.CODE, ISSUER, kid -> elsewhere, reference, TTL)).getMessage());
 
 		// and it was spent by being presented, so it can't be retried: the entry is a
 		// tombstone now, and presenting the same reference again reads as a replay
 		IuTestLogger.expect(GrantStore.class.getName(), Level.WARNING, "grant-reject:replayed:grant\\+jwt");
 		assertEquals("invalid_grant; Replayed grant+jwt reference", assertThrows(IuBadRequestException.class,
-				() -> store.take(GrantStore.CODE, ISSUER, elsewhere, reference, TTL)).getMessage());
+				() -> store.take(GrantStore.CODE, ISSUER, kid -> elsewhere, reference, TTL)).getMessage());
 	}
 
 	@Test

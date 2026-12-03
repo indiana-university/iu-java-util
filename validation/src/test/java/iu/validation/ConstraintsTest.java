@@ -374,6 +374,61 @@ public class ConstraintsTest {
 	}
 
 	@Test
+	public void testDigitsDoesNotOverflowForAHugeExponent() {
+		// precision 1, scale -2147483647: 2147483648 integer digits, past int range
+		assertFalse(valid("getDigits", Digits.class, new BigDecimal("1E2147483647")));
+		assertTrue(valid("getDigits", Digits.class, new BigDecimal("1E-2")));
+		assertFalse(valid("getDigits", Digits.class, new BigDecimal("1E-2147483647")));
+	}
+
+	@Test
+	public void testNaNFailsEveryNumericConstraint() {
+		for (final var nan : List.<Object>of(Double.NaN, Float.NaN, "not a number")) {
+			assertFalse(valid("getAtLeastFive", Min.class, nan));
+			assertFalse(valid("getAtMostFive", Max.class, nan));
+			assertFalse(valid("getAtLeastFivePointFive", DecimalMin.class, nan));
+			assertFalse(valid("getAboveFivePointFive", DecimalMin.class, nan));
+			assertFalse(valid("getAtMostFivePointFive", DecimalMax.class, nan));
+			assertFalse(valid("getBelowFivePointFive", DecimalMax.class, nan));
+			assertFalse(valid("getDigits", Digits.class, nan));
+			assertFalse(valid("getPositive", Positive.class, nan));
+			assertFalse(valid("getPositiveOrZero", PositiveOrZero.class, nan));
+			assertFalse(valid("getNegative", Negative.class, nan));
+			assertFalse(valid("getNegativeOrZero", NegativeOrZero.class, nan));
+		}
+	}
+
+	@Test
+	public void testInfinitiesAreOrderedBeyondEveryBound() {
+		for (final var up : List.<Object>of(Double.POSITIVE_INFINITY, Float.POSITIVE_INFINITY)) {
+			assertTrue(valid("getAtLeastFive", Min.class, up));
+			assertFalse(valid("getAtMostFive", Max.class, up));
+			assertTrue(valid("getAboveFivePointFive", DecimalMin.class, up));
+			assertFalse(valid("getAtMostFivePointFive", DecimalMax.class, up));
+			assertTrue(valid("getPositive", Positive.class, up));
+			assertFalse(valid("getNegativeOrZero", NegativeOrZero.class, up));
+			assertFalse(valid("getDigits", Digits.class, up));
+		}
+		for (final var down : List.<Object>of(Double.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+			assertFalse(valid("getAtLeastFive", Min.class, down));
+			assertTrue(valid("getAtMostFive", Max.class, down));
+			assertFalse(valid("getAtLeastFivePointFive", DecimalMin.class, down));
+			assertTrue(valid("getBelowFivePointFive", DecimalMax.class, down));
+			assertTrue(valid("getNegative", Negative.class, down));
+			assertFalse(valid("getPositiveOrZero", PositiveOrZero.class, down));
+			assertFalse(valid("getDigits", Digits.class, down));
+		}
+	}
+
+	@Test
+	public void testNumericTextIsCompared() {
+		assertTrue(valid("getAtLeastFive", Min.class, "5"));
+		assertFalse(valid("getAtLeastFive", Min.class, "4.9"));
+		assertTrue(valid("getDigits", Digits.class, "123.45"));
+		assertFalse(valid("getDigits", Digits.class, "123.456"));
+	}
+
+	@Test
 	public void testSign() {
 		assertTrue(valid("getPositive", Positive.class, null));
 		assertTrue(valid("getPositive", Positive.class, 1));

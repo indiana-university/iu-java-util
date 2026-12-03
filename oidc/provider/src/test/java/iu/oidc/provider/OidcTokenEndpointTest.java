@@ -123,6 +123,9 @@ public class OidcTokenEndpointTest {
 	private final WebKey issuerKey = WebKey.builder(Algorithm.ES256).keyId(IdGenerator.generateId()).ephemeral()
 			.build();
 
+	/** The keys the provider is configured with, which a test may rotate. */
+	private Iterable<WebKey> jwks = List.of(issuerKey);
+
 	private OidcTokenEndpoint endpoint;
 
 	@BeforeEach
@@ -146,7 +149,7 @@ public class OidcTokenEndpointTest {
 
 			@Override
 			public Iterable<WebKey> getJwks() {
-				return List.of(issuerKey);
+				return jwks;
 			}
 
 			@Override
@@ -955,6 +958,86 @@ public class OidcTokenEndpointTest {
 		doReturn(List.of(keyed, publicRecord)).when(clientEndpoint).getAuthorizations();
 	}
 
+	@Test
+	void testAClientBothPublicAndConfidentialIsRefused() {
+		// the keyless record would accept a bare request from a client registered to
+		// present a secret, so the registration is refused before any credential is
+		// read -- with a secret or without one
+		registerSecretOrPublic();
+
+		assertError("invalid_client", "Client registration mixes public and confidential authorization", 401,
+				publicRequest("client_credentials"));
+		assertError("invalid_client", "Client registration mixes public and confidential authorization", 401,
+				request("client_credentials"));
+	}
+
+	@Test
+	void testAClientPublicOnOneEndpointAndConfidentialOnAnotherIsRefused() {
+		// a request not bound by redirect_uri reaches every endpoint the client has
+		final var keyed = register();
+		final var keyless = registerPublic();
+		when(keyless.getRedirectUri()).thenReturn(URI.create("https://client.example.iu.edu/other"));
+		register(List.of(keyed, keyless));
+
+		final var bare = publicRequest("refresh_token");
+		when(bare.getRefreshToken()).thenReturn("anything");
+		assertError("invalid_client", "Client registration mixes public and confidential authorization", 401, bare);
+	}
+
+	@Test
+	void testAReferenceSignedBeforeAKeyRotationStillRedeems() {
+		register();
+		claimsHoldNothing();
+
+		// filed under the key in use at the time, then a new key is put ahead of it
+		final var code = store(GrantStore.CODE, grant("openid"), ACCESS_TTL);
+		final var refreshToken = store(GrantStore.REFRESH, grant("openid"), ACCESS_TTL);
+		final var rotated = WebKey.builder(Algorithm.ES256).keyId(IdGenerator.generateId()).ephemeral().build();
+		jwks = List.of(rotated, issuerKey);
+
+		final var redeem = request("authorization_code");
+		when(redeem.getCode()).thenReturn(code);
+		when(redeem.getRedirectUri()).thenReturn(REDIRECT.toString());
+		final var issued = issued(redeem);
+
+		// what is issued now is signed by the new key
+		assertNotNull(WebToken.verify(issued.accessToken(), rotated));
+
+		final var refresh = request("refresh_token");
+		when(refresh.getRefreshToken()).thenReturn(refreshToken);
+		assertNotNull(issued(refresh).accessToken());
+	}
+
+	@Test
+	void testAReferenceSignedByARetiredKeyIsRefused() {
+		register();
+
+		final var code = store(GrantStore.CODE, grant("openid"), ACCESS_TTL);
+		jwks = List.of(WebKey.builder(Algorithm.ES256).keyId(IdGenerator.generateId()).ephemeral().build());
+
+		final var redeem = request("authorization_code");
+		when(redeem.getCode()).thenReturn(code);
+		when(redeem.getRedirectUri()).thenReturn(REDIRECT.toString());
+		IuTestLogger.expect(GrantStore.class.getName(), Level.WARNING, "grant-reject:unverified:grant\\+jwt",
+				IllegalStateException.class);
+		assertError("invalid_grant", "Invalid or expired " + GrantStore.CODE + " reference", 400, redeem);
+	}
+
+	@Test
+	void testNoRefreshTokenIsIssuedForAnAuthenticationOfUnknownAge() {
+		// the authorization endpoint refuses such a principal; a grant filed some
+		// other way still redeems, but without a refresh token whose lifetime could
+		// not be capped by the age of an authentication nobody dated
+		register();
+		claimsHoldNothing();
+
+		final var undated = grant("openid offline_access");
+		when(undated.getAuthnInstant()).thenReturn(null);
+		final var issued = issued(codeRequest(undated));
+		assertNotNull(issued.accessToken());
+		assertNull(issued.refreshToken());
+	}
+
 	/** Redeems a freshly filed code over request(...) and answers its refresh token. */
 	private String refreshTokenFromCode() {
 		final var grant = grant("openid offline_access");
@@ -965,7 +1048,7 @@ public class OidcTokenEndpointTest {
 
 	@Test
 	void testARefreshTokenCarriesHowItsCodeWasRedeemedThroughEveryRotation() {
-		registerSecretOrPublic();
+		register();
 		claimsHoldNothing();
 
 		final var refreshToken = refreshTokenFromCode();
@@ -982,13 +1065,15 @@ public class OidcTokenEndpointTest {
 
 	@Test
 	void testARefreshTokenACodeRedeemedWithASecretBeganIsNotRedeemedWithNothing() {
-		// the endpoint would accept a bare request, and the refresh token is a bearer
-		// value; the method it was bound to is what refuses the line to whoever holds
-		// a copy of it without the secret
-		registerSecretOrPublic();
+		// a registration moved from confidential to public after the line began: the
+		// endpoint now accepts a bare request, and the refresh token is a bearer value;
+		// the method it was bound to is what refuses the line to whoever holds a copy
+		// of it without the secret
+		register();
 		claimsHoldNothing();
 
 		final var refreshToken = refreshTokenFromCode();
+		registerPublic();
 		final var bare = publicRequest("refresh_token");
 		when(bare.getRefreshToken()).thenReturn(refreshToken);
 		assertError("invalid_grant",
@@ -998,7 +1083,7 @@ public class OidcTokenEndpointTest {
 
 	@Test
 	void testARefreshTokenIsBoundToTheExactMethodNotJustAnyCredential() {
-		registerSecretOrPublic();
+		register();
 		claimsHoldNothing();
 
 		final var refreshToken = refreshTokenFromCode();

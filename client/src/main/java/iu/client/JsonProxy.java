@@ -32,7 +32,6 @@
 package iu.client;
 
 import java.beans.Introspector;
-import java.io.StringWriter;
 import java.lang.reflect.AnnotatedElement;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
@@ -45,14 +44,12 @@ import java.util.function.Supplier;
 
 import edu.iu.GenericTypes;
 import edu.iu.IuObject;
-import edu.iu.client.IuJson;
 import edu.iu.client.IuJsonAdapter;
 import edu.iu.client.IuJsonProperties;
 import edu.iu.client.IuJsonPropertyNameFormat;
 import edu.iu.client.IuJsonSerializationOptions;
 import jakarta.json.JsonObject;
 import jakarta.json.JsonValue;
-import jakarta.json.stream.JsonGenerator;
 
 /**
  * Thin invocation handler for wrapping JSON objects in a Java interface.
@@ -296,12 +293,10 @@ public final class JsonProxy implements InvocationHandler {
 		if (methodName.equals("hashCode"))
 			return properties.toJsonObject().hashCode();
 
-		if (methodName.equals("toString")) {
-			final var writer = new StringWriter();
-			IuJson.PROVIDER.createWriterFactory(Map.of(JsonGenerator.PRETTY_PRINTING, true)).createWriter(writer)
-					.write(properties.toJsonObject());
-			return checkResolvedValue(methodName, writer.toString());
-		}
+		// names the properties without their values: a wrapped configuration may
+		// hold secrets, and a proxy reaches log messages through string concatenation
+		if (methodName.equals("toString"))
+			return checkResolvedValue(methodName, targetInterface.getSimpleName() + properties.names());
 
 		// named as Introspector names them, so a getter reads the key JsonSerializer
 		// writes for it

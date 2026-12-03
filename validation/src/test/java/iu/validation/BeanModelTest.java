@@ -38,6 +38,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.beans.PropertyDescriptor;
 import java.lang.annotation.Annotation;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -315,6 +316,42 @@ public class BeanModelTest {
 		assertTrue(addresses.cascade() || addresses.cascadeElements());
 	}
 
+
+	public record Component(@NotBlank String code) {
+	}
+
+	public static class PublicField {
+		@NotNull
+		public String label;
+	}
+
+	@Test
+	public void testARecordIsReadThroughItsComponentAccessor() throws Exception {
+		final var code = properties(Component.class).get("code");
+		assertEquals(Component.class.getMethod("code"), code.reader());
+		assertEquals(Set.of(NotBlank.class), types(code.constraints()));
+		assertEquals("x", code.value(new Component("x")));
+	}
+
+	@Test
+	public void testAPublicFieldWithNoGetterIsReadThroughTheField() throws Exception {
+		final var label = properties(PublicField.class).get("label");
+		assertEquals(PublicField.class.getField("label"), label.reader());
+
+		final var bean = new PublicField();
+		bean.label = "x";
+		assertEquals("x", label.value(bean));
+	}
+
+	@Test
+	public void testAGetterReplacesAPublicFieldAsReader() throws Exception {
+		// a public field reached before a getter of the same name, from a type the
+		// field's declaring type doesn't see, gives way to the getter
+		final var collector = new ConstraintCollector("label");
+		collector.merge(PublicField.class.getField("label"));
+		collector.merge(Base.class, new PropertyDescriptor("name", Base.class, "getName", null));
+		assertEquals(Base.class.getMethod("getName"), collector.build().reader());
+	}
 	@Test
 	public void testOptionalSuppliesElementConstraints() {
 		final var maybe = properties(Containers.class).get("maybe");

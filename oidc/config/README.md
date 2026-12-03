@@ -99,7 +99,7 @@ Each endpoint is selected by the `redirect_uri` an authorization request repeats
 - **Tokens.** `alg` signs, and `enc` with `encryptJwk` encrypts, the ID token issued to the endpoint.
 - **Resources.** The requested `resource` selects among `getResources()`, and the scopes the matching entries declare are what the request may ask for. The entry with no `uri` is the one a request naming no resource matches.
 - **Access.** `getAccessRoles()` names the identity roles that entitle an end user to a token from the endpoint at all. `null` or empty admits no one, and `ALL` admits anyone.
-- **Impersonation.** `getBackdoorRoles()` names the identity roles that entitle the holder of an `actor_token` to request another principal's token by RFC 8693 token exchange. `null` or empty refuses everyone, `ALL` opens it to anyone, and a production deployment refuses every exchange before reading it.
+- **Impersonation.** `getBackdoorRoles()` names the identity roles that entitle the holder of an `actor_token` to request another principal's token by RFC 8693 token exchange. `null` or empty refuses everyone, `ALL` is not a wildcard here and is ignored so impersonation is never open to anyone, and a production deployment refuses every exchange before reading it.
 
 ### Lifecycle
 
@@ -107,7 +107,7 @@ Everything in a registration lives and dies with its parent: endpoints with thei
 
 **Authorization records** are owned by the endpoint that lists them.
 
-- **Public and closed endpoints.** An endpoint with no record accepts nothing, not even a public request with no credential. A record that carries no key is what registers an endpoint as public.
+- **Public and closed endpoints.** An endpoint with no record accepts nothing, not even a public request with no credential. A record that carries no key is what registers an endpoint as public. A client is public or confidential, never both: one registering a keyed record and a keyless record, on the same endpoint or on two of its endpoints, is refused at both the authorization and token endpoints, since the keyless record would accept a request presenting no credential from a client registered to present one.
 - **Rotation.** An endpoint tries its records in order, and the first that accepts the presented credential wins. Rotate by adding the new record ahead of the old one on each endpoint that should honor it, and letting the old one reach `expires`. An expired record is skipped rather than refused, so rotation needs no change to the client itself.
 - **Revocation.** Takes effect when the client's cached registration does. Revoking or expiring a record invalidates that one client's cache entry.
 - **Key material.** A credential honored by several endpoints is a record on each of them. An implementation that wants to manage one key in one place keeps its own identity for it and expands it per endpoint when it assembles the registration.

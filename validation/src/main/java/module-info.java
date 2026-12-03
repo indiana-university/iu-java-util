@@ -43,14 +43,6 @@
  * {@link jakarta.validation.ValidatorFactory}, or XML configuration is
  * involved.
  * </p>
- * 
- * <p>
- * {@code iu.util.type} is an optional dependency. When it is resolved
- * <em>and</em> an implementation service provider initializes, generic type
- * arguments are resolved through the full type hierarchy; otherwise an
- * equivalent reflective introspector is used. Neither the API nor the results
- * differ between the two.
- * </p>
  */
 module iu.util.validation {
 	exports edu.iu.validation;
@@ -59,6 +51,4 @@ module iu.util.validation {
 	requires java.desktop;
 	requires java.logging;
 	requires transitive jakarta.validation;
-
-	requires static iu.util.type;
 }

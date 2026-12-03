@@ -343,6 +343,26 @@ public final class SamlServiceProvider implements IuSamlServiceProvider {
 		}
 	}
 
+	/**
+	 * Determines whether a URI host names the local machine.
+	 *
+	 * <p>
+	 * Only {@code localhost} and loopback IP literals qualify; no name is
+	 * resolved.
+	 * </p>
+	 *
+	 * @param host URI host, as returned by {@link URI#getHost()}
+	 * @return true if host is {@code localhost}, an IPv4 address in
+	 *         {@code 127.0.0.0/8}, or the IPv6 loopback address; else false
+	 */
+	static boolean isLoopback(String host) {
+		return host != null //
+				&& ("localhost".equalsIgnoreCase(host) //
+						|| host.matches("127(\\.\\d{1,3}){3}") //
+						|| "[::1]".equals(host) //
+						|| "[0:0:0:0:0:0:0:1]".equals(host));
+	}
+
 	@Override
 	public String metadata() {
 		return getServiceProviderMetadata(config.get());
@@ -352,6 +372,14 @@ public final class SamlServiceProvider implements IuSamlServiceProvider {
 	public IuStatefulRedirect initRequest(URI postUri, URI returnUri) {
 		Objects.requireNonNull(returnUri, "Missing returnUri");
 		Objects.requireNonNull(postUri, "Missing postUri");
+
+		// The IdP posts cross-site, so the pre-authentication session cookie is
+		// SameSite=None, which browsers only accept with Secure: over https, or
+		// from a loopback host for local development.
+		if (!"https".equals(postUri.getScheme()) //
+				&& !isLoopback(postUri.getHost()))
+			throw new IllegalStateException(
+					"postUri must use https, unless the host is localhost or loopback: " + postUri);
 
 		final var config = this.config.get();
 		final var sessionId = IdGenerator.generateId();
@@ -412,7 +440,6 @@ public final class SamlServiceProvider implements IuSamlServiceProvider {
 		session.setSameSite("None");
 
 		final var setCookie = sessionHandler.store(session);
-		// TODO: verify Secure flag is present, throw ISE if not
 
 		return new IuStatefulRedirect() {
 			@Override
@@ -433,7 +460,16 @@ public final class SamlServiceProvider implements IuSamlServiceProvider {
 		final var config = this.config.get();
 		final var metadata = getMetadataResolver(config);
 
-		final var session = sessionHandler.activate(requestAttributes.getCookies());
+		final var cookies = requestAttributes.getCookies();
+		final var session = sessionHandler.activate(cookies);
+		if (session == null)
+			throw new IllegalStateException("Missing, expired, or already used SAML pre-authentication session");
+
+		// One response per request: the pre-authentication session is consumed
+		// whether or not the response is valid, so replaying the same POST with
+		// the same cookie can't mint another session.
+		sessionHandler.remove(cookies);
+
 		final var preAuth = session.getDetail(SamlPreAuthentication.class);
 		session.clearDetail(SamlPreAuthentication.class);
 

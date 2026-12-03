@@ -95,7 +95,18 @@ import jakarta.persistence.EntityNotFoundException;
  * A save applies its input onto the row already stored under that key when
  * there is one, so columns the input does not carry -- when the row was
  * created, which parent it belongs to -- survive an update. A merge applies
- * only the values a partial input carries.
+ * only the values a partial input carries, and only to a row that still exists:
+ * it updates, and never inserts.
+ * </p>
+ *
+ * <p>
+ * The stored row a save, merge or delete starts from is read
+ * {@link IuDao#loadBean(Class, Map, boolean) observed}, bypassing any
+ * process-wide read cache, so it is the row as stored when the operation
+ * began. Every column is then written back, so another writer's change between
+ * that read and the write is overwritten; a save, merge or delete that must not
+ * lose a concurrent update should run in a transaction, which is also what
+ * makes a parent and its child rows change together.
  * </p>
  *
  * <h2>Parent and child rows</h2>
@@ -316,6 +327,22 @@ public abstract class IuEntityDao<K, I, E> {
 	 * cast it to the parent entity type.
 	 * </p>
 	 *
+	 * <p>
+	 * Because the value is thread-wide, it is also seen by a DAO that has nothing
+	 * to do with the parent. Binding is strict, so a lookup on such a DAO from
+	 * inside a hook fails fast: a load, save, merge or delete throws
+	 * {@link IllegalArgumentException} ("unexpected parent"), and a search filters
+	 * out every row. This is deliberate; a hook that needs an unrelated row clears
+	 * the parent for that call:
+	 * </p>
+	 *
+	 * <pre>
+	 * protected void afterLoad(Order order) {
+	 * 	final var customer = withParent(null, () -&gt; customerDao.load(order.getCustomerId()));
+	 * 	// ...
+	 * }
+	 * </pre>
+	 *
 	 * @return parent entity; null when no such hook is running
 	 */
 	protected Object parent() {
@@ -468,13 +495,24 @@ public abstract class IuEntityDao<K, I, E> {
 	/**
 	 * Gets the order a search answers entities in.
 	 *
-	 * @return natural order when the entity is {@link Comparable}; otherwise null,
+	 * <p>
+	 * {@link #merge(Iterable)} gives each stored child row its position in this
+	 * order, so a {@link SequencedEntity} that is not {@link Comparable} is ordered
+	 * by its sequence number, rows with none last: otherwise the database's
+	 * unspecified order would resequence stored rows arbitrarily.
+	 * </p>
+	 *
+	 * @return natural order when the entity is {@link Comparable}; sequence order,
+	 *         nulls last, when it is a {@link SequencedEntity}; otherwise null,
 	 *         leaving results in the order the database answered them
 	 */
 	@SuppressWarnings({ "unchecked", "rawtypes" })
 	protected Comparator<? super E> order() {
 		if (Comparable.class.isAssignableFrom(entityClass))
 			return (a, b) -> ((Comparable) a).compareTo(b);
+		else if (SequencedEntity.class.isAssignableFrom(entityClass))
+			return Comparator.<E, Integer>comparing(e -> ((SequencedEntity) e).getSeq(),
+					Comparator.nullsLast(Comparator.naturalOrder()));
 		else
 			return null;
 	}
@@ -482,6 +520,12 @@ public abstract class IuEntityDao<K, I, E> {
 	/**
 	 * Performs secondary lookups and populates related values on an entity just
 	 * read.
+	 *
+	 * <p>
+	 * Runs with {@link #parent()} set to {@code entity}, so a lookup on a DAO
+	 * unrelated to it is wrapped in {@code withParent(null, ...)}; see
+	 * {@link #parent()}.
+	 * </p>
 	 *
 	 * @param entity entity
 	 */
@@ -509,7 +553,7 @@ public abstract class IuEntityDao<K, I, E> {
 	 *
 	 * <p>
 	 * The event is invoked by both {@link #save} and {@link #merge} after applying
-	 * or merging input, on all entities, prior to {@link IuDao#saveBean}.
+	 * or merging input, on all entities, prior to {@link IuDao#saveBean} (save) or {@link IuDao#updateBean} (merge).
 	 * </p>
 	 *
 	 * @param input  input provided to {@link #save} or {@link #merge}
@@ -533,6 +577,12 @@ public abstract class IuEntityDao<K, I, E> {
 	 * carries is not on the entity.
 	 * </p>
 	 *
+	 * <p>
+	 * Runs with {@link #parent()} set to {@code entity}, so a lookup on a DAO
+	 * unrelated to it is wrapped in {@code withParent(null, ...)}; see
+	 * {@link #parent()}.
+	 * </p>
+	 *
 	 * @param input  input provided to {@link #save}
 	 * @param entity entity as saved
 	 */
@@ -544,11 +594,17 @@ public abstract class IuEntityDao<K, I, E> {
 	 * operation.
 	 *
 	 * <p>
-	 * This event is invoked by {@link #merge} after {@link IuDao#saveBean}
+	 * This event is invoked by {@link #merge} after {@link IuDao#updateBean}
 	 * completes successfully. Only this method or {@link #afterSave} will be
 	 * invoked, not both.
 	 * </p>
-	 * 
+	 *
+	 * <p>
+	 * Runs with {@link #parent()} set to {@code entity}, so a lookup on a DAO
+	 * unrelated to it is wrapped in {@code withParent(null, ...)}; see
+	 * {@link #parent()}.
+	 * </p>
+	 *
 	 * @param input  input provided to {@link #merge}
 	 * @param entity entity as saved
 	 */
@@ -562,6 +618,12 @@ public abstract class IuEntityDao<K, I, E> {
 	 * Not invoked when no row exists under the key.
 	 * </p>
 	 *
+	 * <p>
+	 * Runs with {@link #parent()} set to {@code entity}, so a lookup on a DAO
+	 * unrelated to it is wrapped in {@code withParent(null, ...)}; see
+	 * {@link #parent()}.
+	 * </p>
+	 *
 	 * @param entity entity being deleted
 	 */
 	protected void beforeDelete(E entity) {
@@ -571,7 +633,14 @@ public abstract class IuEntityDao<K, I, E> {
 	 * Performs secondary actions after the row itself is deleted.
 	 *
 	 * <p>
-	 * Not invoked when no row exists under the key.
+	 * Not invoked when no row exists under the key, including a row deleted by
+	 * someone else after {@link #beforeDelete} ran.
+	 * </p>
+	 *
+	 * <p>
+	 * Runs with {@link #parent()} set to {@code entity}, so a lookup on a DAO
+	 * unrelated to it is wrapped in {@code withParent(null, ...)}; see
+	 * {@link #parent()}.
 	 * </p>
 	 *
 	 * @param entity entity just deleted
@@ -604,7 +673,20 @@ public abstract class IuEntityDao<K, I, E> {
 	 *                                  {@link #bind}
 	 */
 	public E load(K key) throws EntityNotFoundException {
-		final var entity = dao().loadBean(entityClass, id(key));
+		return load(key, false);
+	}
+
+	/**
+	 * Loads an entity by key, binds it, and runs {@link #afterLoad}.
+	 *
+	 * @param key     key
+	 * @param observe true to read the row as stored now, for a write; see
+	 *                {@link IuDao#loadBean(Class, Map, boolean)}
+	 * @return loaded entity
+	 * @throws EntityNotFoundException if nothing is registered under the key
+	 */
+	private E load(K key, boolean observe) throws EntityNotFoundException {
+		final var entity = dao().loadBean(entityClass, id(key), observe);
 		bind(parent(), entity);
 		withParent(entity, () -> afterLoad(entity));
 		return entity;
@@ -829,7 +911,7 @@ public abstract class IuEntityDao<K, I, E> {
 		{
 			E loadedEntity;
 			try {
-				loadedEntity = dao().loadBean(entityClass, id(saveKey));
+				loadedEntity = dao().loadBean(entityClass, id(saveKey), true);
 				newEntity = false;
 			} catch (EntityNotFoundException e) {
 				loadedEntity = newEntity(saveKey);
@@ -922,7 +1004,7 @@ public abstract class IuEntityDao<K, I, E> {
 	 * <p>
 	 * This method differs from {@link #save(Object, Object, Object) save} in two
 	 * ways. Null values in the input preserve the existing value, where save clears
-	 * it. And merge requires an existing row, loaded through {@link #load(Object)}
+	 * it. And merge requires an existing row, loaded as {@link #load(Object)} loads it
 	 * so that {@link #afterLoad} is invoked, which facilitates appending or
 	 * modifying specific related values.
 	 * </p>
@@ -959,7 +1041,7 @@ public abstract class IuEntityDao<K, I, E> {
 	 * <p>
 	 * This method differs from {@link #save(Object, Object) save} in two ways. Null
 	 * values in the input preserve the existing value, where save clears it. And
-	 * merge requires an existing row, loaded through {@link #load(Object)} so that
+	 * merge requires an existing row, loaded as {@link #load(Object)} loads it, so that
 	 * {@link #afterLoad} is invoked, which facilitates appending or modifying
 	 * specific related values.
 	 * </p>
@@ -977,6 +1059,13 @@ public abstract class IuEntityDao<K, I, E> {
 	 * {@link IllegalArgumentException}, never an {@link EntityNotFoundException}.
 	 * The sequence number is injected after the input is applied and before
 	 * {@link #afterInput}, as in {@link #save(Object, Object) save}.
+	 * </p>
+	 *
+	 * <p>
+	 * The row is read as stored now, bypassing any process-wide read cache, and
+	 * written with {@link IuDao#updateBean}, never inserted: a row deleted since it
+	 * was read is reported with {@link EntityNotFoundException} rather than
+	 * recreated.
 	 * </p>
 	 *
 	 * @param key   of the row to merge with; may be null if the key is provided by
@@ -1000,7 +1089,7 @@ public abstract class IuEntityDao<K, I, E> {
 			throws EntityNotFoundException, IllegalArgumentException, NullPointerException {
 		final var mergeKey = IuObject.once(key, key(input), "key");
 
-		final var entity = load(mergeKey);
+		final var entity = load(mergeKey, true);
 
 		beforeInput(input, entity);
 
@@ -1012,7 +1101,8 @@ public abstract class IuEntityDao<K, I, E> {
 
 		afterInput(input, entity);
 
-		dao().saveBean(entity);
+		// an update, never a save: a row deleted since it was read is not recreated
+		dao().updateBean(entity);
 
 		withParent(entity, () -> afterMerge(input, entity));
 
@@ -1044,7 +1134,7 @@ public abstract class IuEntityDao<K, I, E> {
 	 * its position in that order, including rows the collection does not name
 	 * (those are merged with no input), and each new child takes the next position
 	 * after the stored rows. Rows that need no change are expected to be skipped by
-	 * {@link IuDao#saveBean}, though their hooks still run.
+	 * {@link IuDao#updateBean}, though their hooks still run.
 	 * </p>
 	 *
 	 * @param parent   parent object
@@ -1075,7 +1165,7 @@ public abstract class IuEntityDao<K, I, E> {
 	 * its position in that order, including rows the collection does not name
 	 * (those are merged with no input), and each new child takes the next position
 	 * after the stored rows. Rows that need no change are expected to be skipped by
-	 * {@link IuDao#saveBean}, though their hooks still run.
+	 * {@link IuDao#updateBean}, though their hooks still run.
 	 * </p>
 	 *
 	 * @param children child collection; null to leave stored child rows unchanged
@@ -1152,6 +1242,13 @@ public abstract class IuEntityDao<K, I, E> {
 	 * no entity is stored under the key.
 	 * </p>
 	 *
+	 * <p>
+	 * The row is read as stored now, bypassing any process-wide read cache. A row
+	 * deleted by someone else after it was read is already gone, as asked, so the
+	 * delete finding no row returns quietly, without invoking
+	 * {@link #afterDelete}.
+	 * </p>
+	 *
 	 * @param key key
 	 * @throws IllegalArgumentException if the entity is not a valid child of the
 	 *                                  active parent, as determined by
@@ -1160,7 +1257,7 @@ public abstract class IuEntityDao<K, I, E> {
 	public void delete(K key) {
 		final E entity;
 		try {
-			entity = dao().loadBean(entityClass, id(key));
+			entity = dao().loadBean(entityClass, id(key), true);
 		} catch (EntityNotFoundException e) {
 			return;
 		}
@@ -1169,7 +1266,12 @@ public abstract class IuEntityDao<K, I, E> {
 
 		withParent(entity, () -> {
 			beforeDelete(entity);
-			dao().deleteBean(entity);
+			try {
+				dao().deleteBean(entity);
+			} catch (EntityNotFoundException e) {
+				// deleted by someone else since it was read: already gone, as asked
+				return;
+			}
 			afterDelete(entity);
 		});
 	}

@@ -32,11 +32,15 @@
 package iu.type;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.lang.ref.Reference;
 import java.util.List;
@@ -47,6 +51,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import edu.iu.test.IuTestLogger;
+import edu.iu.type.IuResource;
 import edu.iu.type.IuType;
 import edu.iu.type.testresources.InterceptorSupport;
 import edu.iu.type.testresources.InterceptorSupport.AnInterceptorTarget;
@@ -64,12 +69,17 @@ import edu.iu.type.testresources.InterceptorSupport.DoublesParameters;
 import edu.iu.type.testresources.InterceptorSupport.ExcludesDefaults;
 import edu.iu.type.testresources.InterceptorSupport.ExcludesDefaultsOnMethod;
 import edu.iu.type.testresources.InterceptorSupport.FailsInInterceptor;
+import edu.iu.type.testresources.InterceptorSupport.InterceptedResource;
 import edu.iu.type.testresources.InterceptorSupport.OnClass;
 import edu.iu.type.testresources.InterceptorSupport.OnMethod;
 import edu.iu.type.testresources.InterceptorSupport.OnSelf;
 import edu.iu.type.testresources.InterceptorSupport.Ordered;
 import edu.iu.type.testresources.InterceptorSupport.Plain;
 import edu.iu.type.testresources.InterceptorSupport.SharesData;
+import edu.iu.type.testresources.InterceptorSupport.UsesFailsOnInit;
+import edu.iu.type.testresources.InterceptorSupport.UsesInitialized;
+import edu.iu.type.testresources.InterceptorSupport.UsesInterceptsPostConstruct;
+import edu.iu.type.testresources.InterceptorSupport.UsesInterceptsPreDestroy;
 import edu.iu.type.testresources.InterceptorSupport.UsesNoParameter;
 import edu.iu.type.testresources.InterceptorSupport.UsesOverriding;
 import edu.iu.type.testresources.InterceptorSupport.UsesPrivateSub;
@@ -77,6 +87,9 @@ import edu.iu.type.testresources.InterceptorSupport.UsesStatic;
 import edu.iu.type.testresources.InterceptorSupport.UsesTwo;
 import edu.iu.type.testresources.InterceptorSupport.UsesVoid;
 import edu.iu.type.testresources.InterceptorSupport.UsesWrongParameter;
+import edu.iu.type.testresources.override.PackageBase;
+import edu.iu.type.testresources.override.other.UsesOtherPackageInterceptor;
+import jakarta.annotation.Resource;
 
 @SuppressWarnings({ "javadoc", "unchecked", "rawtypes" })
 public class InterceptorTests {
@@ -132,7 +145,7 @@ public class InterceptorTests {
 
 		InterceptorSupport.LOG.clear();
 		destroy(target);
-		assertEquals(List.of("recording destroyed"), InterceptorSupport.LOG);
+		assertEquals(List.of("close", "recording destroyed"), InterceptorSupport.LOG);
 
 		assertEquals("a", exec(target, "echo", new Class<?>[] { String.class }, "a"));
 		assertEquals(2, InterceptorSupport.created);
@@ -143,7 +156,8 @@ public class InterceptorTests {
 	public void testLifecycleCallbacksAreNotIntercepted() throws Exception {
 		final var target = new OnClass();
 		exec(target, "init");
-		assertEquals(List.of("init"), InterceptorSupport.LOG);
+		exec(target, "close");
+		assertEquals(List.of("init", "close"), InterceptorSupport.LOG);
 		assertEquals(0, InterceptorSupport.created);
 	}
 
@@ -171,7 +185,97 @@ public class InterceptorTests {
 	@Test
 	public void testStaticMethod() throws Exception {
 		assertEquals("a", IuType.of(OnClass.class).method("staticEcho", String.class).exec("a"));
-		assertEquals(List.of("recording staticEcho"), InterceptorSupport.LOG);
+		assertEquals(List.of(), InterceptorSupport.LOG);
+		assertEquals(0, InterceptorSupport.created);
+	}
+
+	@Test
+	public void testStaticMethodWithTargetAroundInvoke() throws Exception {
+		assertEquals("static", IuType.of(OnSelf.class).method("staticValue").exec());
+		assertEquals(List.of(), InterceptorSupport.LOG);
+	}
+
+	@Test
+	public void testPrivateMethod() throws Exception {
+		final var target = new InterceptedResource();
+		assertEquals("hidden", exec(target, "hidden"));
+		assertEquals(List.of(), InterceptorSupport.LOG);
+		assertEquals(0, InterceptorSupport.created);
+	}
+
+	@Test
+	public void testInterceptorPostConstruct() throws Exception {
+		final var target = new UsesInitialized();
+		assertEquals("value", exec(target, "value"));
+		assertEquals("value", exec(target, "value"));
+		assertEquals(List.of("interceptor super init", "interceptor init", "initialized value", "initialized value"),
+				InterceptorSupport.LOG);
+
+		InterceptorSupport.LOG.clear();
+		destroy(target);
+		assertEquals(List.of("interceptor destroyed"), InterceptorSupport.LOG);
+	}
+
+	@Test
+	public void testInterceptorPostConstructFails() {
+		assertEquals("failed on init", assertThrows(IllegalStateException.class,
+				() -> exec(new UsesFailsOnInit(), "value")).getMessage());
+	}
+
+	@Test
+	public void testLifecycleCallbackInterceptorsNotSupported() {
+		final var postConstruct = assertThrows(IllegalArgumentException.class,
+				() -> exec(new UsesInterceptsPostConstruct(), "value"));
+		assertTrue(postConstruct.getMessage().startsWith("Lifecycle callback interceptor methods are not supported"),
+				postConstruct::getMessage);
+
+		final var preDestroy = assertThrows(IllegalArgumentException.class,
+				() -> IuType.of(UsesInterceptsPreDestroy.class).constructor().exec());
+		assertTrue(preDestroy.getMessage().endsWith("InterceptsPreDestroySuper.preDestroy(jakarta.interceptor.InvocationContext) throws java.lang.Exception"),
+				preDestroy::getMessage);
+	}
+
+	@Test
+	@SuppressWarnings("unchecked")
+	public void testResourceInjectionIsNotIntercepted() throws Exception {
+		final var property = TypeFactory.resolveRawClass(InterceptedResource.class).property("resource");
+		final ComponentResourceReference ref = new ComponentResourceReference(property,
+				property.annotation(Resource.class));
+
+		final var value = new Object();
+		final IuResource resource = mock(IuResource.class);
+		when(resource.name()).thenReturn("resource");
+		when(resource.type()).thenReturn((IuType) TypeFactory.resolveRawClass(Object.class));
+		when(resource.get()).thenReturn(value);
+		ref.bind(resource);
+
+		final var target = IuType.of(InterceptedResource.class).constructor().exec();
+		assertSame(value, target.getResource());
+		assertSame(value, ref.value(target));
+
+		ref.bind(null);
+		assertNull(target.getResource());
+		ref.bind(resource);
+		assertSame(value, target.getResource());
+
+		IuType.of(InterceptedResource.class).destroy(target);
+		assertNull(target.getResource());
+		assertEquals(List.of(), InterceptorSupport.LOG);
+		assertEquals(0, InterceptorSupport.created);
+
+		// the public facade runs interceptors
+		property.set(target, value);
+		assertSame(value, property.get(target));
+		assertEquals(List.of("recording setResource", "recording getResource"), InterceptorSupport.LOG);
+		destroy(target);
+	}
+
+	@Test
+	public void testPackagePrivateInterceptorMethodNotOverriddenFromAnotherPackage() throws Exception {
+		PackageBase.LOG.clear();
+		assertEquals("value", exec(new UsesOtherPackageInterceptor(), "value"));
+		assertEquals(List.of("package around"), PackageBase.LOG);
+		PackageBase.LOG.clear();
 	}
 
 	@Test

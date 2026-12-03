@@ -76,6 +76,30 @@ public class InMemoryDataStoreTest {
 	}
 
 	@Test
+	void testNullTtlNeverExpires() {
+		final var now = Instant.now();
+		assertEquals(Instant.MAX, InMemoryDataStore.purgeTime(now, null));
+		assertEquals(now.plusSeconds(1L), InMemoryDataStore.purgeTime(now, Duration.ofSeconds(1L)));
+
+		final var ds = new InMemoryDataStore();
+		final var key1 = new byte[32];
+		ThreadLocalRandom.current().nextBytes(key1);
+		final var val1 = new byte[32];
+		ThreadLocalRandom.current().nextBytes(val1);
+		ds.put(key1, val1, null);
+		assertArrayEquals(val1, ds.get(key1));
+
+		final var key2 = new byte[32];
+		ThreadLocalRandom.current().nextBytes(key2);
+		assertTrue(ds.putIfAbsent(key2, val1, null));
+		assertFalse(ds.putIfAbsent(key2, key2, null));
+		assertArrayEquals(val1, ds.get(key2));
+
+		assertArrayEquals(val1, ds.getAndPut(key2, key2, null));
+		assertArrayEquals(key2, ds.get(key2));
+	}
+
+	@Test
 	void testPutGetList() {
 		final var ds = new InMemoryDataStore();
 		final var key1 = new byte[32];

@@ -45,7 +45,9 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.logging.Logger;
 
+import org.opensaml.saml.common.assertion.AssertionValidationException;
 import org.opensaml.saml.common.assertion.ValidationContext;
+import org.opensaml.saml.common.assertion.ValidationResult;
 import org.opensaml.saml.saml2.assertion.SAML20AssertionValidator;
 import org.opensaml.saml.saml2.assertion.SAML2AssertionValidationParameters;
 import org.opensaml.saml.saml2.assertion.impl.AudienceRestrictionConditionValidator;
@@ -84,7 +86,7 @@ class SamlResponseValidator {
 	private final SAMLSignatureProfileValidator signatureProfileValidator;
 	private final ExplicitKeySignatureTrustEngine trustEngine;
 	private final SAML20AssertionValidator assertionValidator;
-	private final ValidationContext validationContext;
+	private final Map<String, Object> staticParameters;
 	private final Decrypter decrypter;
 
 	/**
@@ -109,14 +111,13 @@ class SamlResponseValidator {
 		assertionValidator = createAssertionValidator(signatureProfileValidator, trustEngine,
 				new IuSubjectConfirmationValidator(allowedRange, config.isFailOnAddressMismatch()));
 
-		validationContext = createValidationContext(config.getServiceProviderEntityId(), sessionId, postUri, remoteAddr,
-				config.getIdentityProviderEntityIds());
+		staticParameters = createStaticParameters(config.getServiceProviderEntityId(), sessionId, postUri,
+				remoteAddr, config.getIdentityProviderEntityIds());
 
 		decrypter = getDecrypter(config.getIdentity());
 
 		LOG.fine("SamlResponseValidator spEntityId: " + config.getServiceProviderEntityId() + "; postUri: "
-				+ postUri.toString() + "; allowedRange: " + allowedRange + "; staticParams: "
-				+ validationContext.getStaticParameters());
+				+ postUri.toString() + "; allowedRange: " + allowedRange + "; staticParams: " + staticParameters);
 	}
 
 	/**
@@ -136,16 +137,17 @@ class SamlResponseValidator {
 	}
 
 	/**
-	 * Creates {@link ValidationContext} from static parameters.
-	 * 
+	 * Creates the static {@link ValidationContext} parameters each assertion is
+	 * validated with.
+	 *
 	 * @param spEntityId   service provider entity ID
 	 * @param sessionId    expected session ID
 	 * @param postUri      HTTP POST binding URI
 	 * @param remoteAddr   remote address
 	 * @param validIssuers valid IDP entity IDs
-	 * @return {@link ValidationContext}
+	 * @return static validation parameters
 	 */
-	static ValidationContext createValidationContext(String spEntityId, String sessionId, URI postUri,
+	static Map<String, Object> createStaticParameters(String spEntityId, String sessionId, URI postUri,
 			InetAddress remoteAddr, Iterable<String> validIssuers) {
 		final Set<String> issuers = new LinkedHashSet<>();
 		validIssuers.forEach(issuers::add);
@@ -156,7 +158,7 @@ class SamlResponseValidator {
 		staticParams.put(SAML2AssertionValidationParameters.SC_VALID_ADDRESSES, Set.of(remoteAddr));
 		staticParams.put(SAML2AssertionValidationParameters.VALID_ISSUERS, issuers);
 		staticParams.put(SAML2AssertionValidationParameters.SIGNATURE_REQUIRED, false);
-		return new ValidationContext(staticParams);
+		return Collections.unmodifiableMap(staticParams);
 	}
 
 	/**
@@ -197,8 +199,6 @@ class SamlResponseValidator {
 		validateSignature(response);
 		final var samlAssertions = validateAssertions(response);
 		final var authnAssertion = IuIterable.select(samlAssertions, a -> a.getAuthnInstant() != null);
-
-		verifySubjectConfirmation();
 
 		final var authnAuthority = authnAssertion.getAuthnAuthority();
 		final var authnInstant = authnAssertion.getAuthnInstant();
@@ -246,18 +246,11 @@ class SamlResponseValidator {
 	Iterable<IuSamlAssertion> validateAssertions(Response response) throws Exception {
 		final Queue<IuSamlAssertion> samlAssertions = new ArrayDeque<>();
 
-		for (Assertion assertion : response.getAssertions()) {
-			assertionValidator.validate(assertion, validationContext);
-			LOG.fine(() -> "saml:valid-assertion\n" + XmlDomUtil.getContent(assertion.getDOM()));
-			samlAssertions.offer(new SamlAssertion(assertion));
-		}
+		for (Assertion assertion : response.getAssertions())
+			samlAssertions.offer(validateAssertion(assertion));
 
-		for (EncryptedAssertion encryptedAssertion : response.getEncryptedAssertions()) {
-			final var assertion = decrypter.decrypt(encryptedAssertion);
-			assertionValidator.validate(assertion, validationContext);
-			LOG.fine(() -> "saml:valid-assertion\n" + XmlDomUtil.getContent(assertion.getDOM()));
-			samlAssertions.offer(new SamlAssertion(assertion));
-		}
+		for (EncryptedAssertion encryptedAssertion : response.getEncryptedAssertions())
+			samlAssertions.offer(validateAssertion(decrypter.decrypt(encryptedAssertion)));
 
 		final var principalNameAttribute = config.getPrincipalNameAttribute();
 		String principalName = null;
@@ -281,10 +274,43 @@ class SamlResponseValidator {
 	}
 
 	/**
-	 * Verifies that previous validation activities provided a confirmed subject
-	 * confirmation.
+	 * Validates a single decrypted SAML assertion.
+	 *
+	 * <p>
+	 * Each assertion is validated in a {@link ValidationContext} of its own, so
+	 * the subject confirmation one assertion carries can't vouch for another. An
+	 * assertion with an authentication statement must carry its own confirmed
+	 * subject confirmation.
+	 * </p>
+	 *
+	 * @param assertion {@link Assertion}
+	 * @return validated {@link SamlAssertion}
+	 * @throws AssertionValidationException from {@link SAML20AssertionValidator}
+	 * @throws IllegalArgumentException     if the assertion isn't valid
 	 */
-	void verifySubjectConfirmation() {
+	IuSamlAssertion validateAssertion(Assertion assertion) throws AssertionValidationException {
+		final var validationContext = new ValidationContext(staticParameters);
+		final var result = assertionValidator.validate(assertion, validationContext);
+		if (!ValidationResult.VALID.equals(result))
+			throw new IllegalArgumentException("SAML assertion validation result " + result + ": "
+					+ validationContext.getValidationFailureMessages());
+
+		LOG.fine(() -> "saml:valid-assertion\n" + XmlDomUtil.getContent(assertion.getDOM()));
+
+		final var samlAssertion = new SamlAssertion(assertion);
+		if (samlAssertion.getAuthnInstant() != null)
+			verifySubjectConfirmation(validationContext);
+		return samlAssertion;
+	}
+
+	/**
+	 * Verifies that an assertion's validation provided a confirmed subject
+	 * confirmation.
+	 *
+	 * @param validationContext {@link ValidationContext} the assertion was
+	 *                          validated in
+	 */
+	void verifySubjectConfirmation(ValidationContext validationContext) {
 		final var confirmation = (SubjectConfirmation) Objects.requireNonNull(
 				validationContext.getDynamicParameters()
 						.get(SAML2AssertionValidationParameters.CONFIRMED_SUBJECT_CONFIRMATION),

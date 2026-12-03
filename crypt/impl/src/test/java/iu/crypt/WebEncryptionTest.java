@@ -342,17 +342,17 @@ public class WebEncryptionTest {
 		final var key = WebKey.ephemeral(Algorithm.A192GCMKW);
 		final var enc = WebEncryption.builder(Encryption.A192GCM).addRecipient(Algorithm.A192GCMKW).key(key);
 		final var enco = IuJson.parse(enc.encrypt("foo").toString()).asJsonObject();
-		final var ench = IuJson.object(enco.getJsonObject("header"))
+		final var ench = IuJson.object(enco.getJsonObject("unprotected"))
 				.add("iv", IuText.base64Url(new byte[] { 1, 2, 3, 4, 5 })).build();
-		final var ence = WebEncryption.parse(IuJson.object(enco).add("header", ench).build().toString());
+		final var ence = WebEncryption.parse(IuJson.object(enco).add("unprotected", ench).build().toString());
 		IuTestLogger.expect("iu.crypt.Jwe", Level.FINE, "CEK decryption failed", IllegalArgumentException.class,
 				e -> "iv must be 96 bits".equals(e.getMessage()));
 		assertInstanceOf(AEADBadTagException.class,
 				assertThrows(IllegalStateException.class, () -> ence.decrypt(key)).getCause());
 
-		final var encth = IuJson.object(enco.getJsonObject("header"))
+		final var encth = IuJson.object(enco.getJsonObject("unprotected"))
 				.add("tag", IuText.base64Url(new byte[] { 1, 2, 3, 4, 5 })).build();
-		final var enct = WebEncryption.parse(IuJson.object(enco).add("header", encth).build().toString());
+		final var enct = WebEncryption.parse(IuJson.object(enco).add("unprotected", encth).build().toString());
 		IuTestLogger.expect("iu.crypt.Jwe", Level.FINE, "CEK decryption failed", IllegalArgumentException.class,
 				e -> "tag must be 128 bits".equals(e.getMessage()));
 		assertInstanceOf(AEADBadTagException.class,

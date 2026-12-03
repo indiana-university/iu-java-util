@@ -31,6 +31,7 @@
  */
 package edu.iu;
 
+import java.util.Locale;
 import java.util.Objects;
 import java.util.function.Function;
 import java.util.regex.Pattern;
@@ -124,7 +125,7 @@ public class IuRuntimeEnvironment {
 		if (!SYSTEM_PROPERTY_REGEX.matcher(system).matches())
 			throw new IllegalArgumentException();
 		else
-			return system.toUpperCase().replace('.', '_').replace('-', '_');
+			return system.toUpperCase(Locale.ROOT).replace('.', '_').replace('-', '_');
 	}
 
 	/**

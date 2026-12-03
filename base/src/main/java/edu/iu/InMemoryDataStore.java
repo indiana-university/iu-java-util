@@ -48,10 +48,9 @@ public class InMemoryDataStore implements IuDataStore {
 		@Override
 		public void run() {
 			final var purgeTime = Instant.now();
-			final var i = data.values().iterator();
-			while (i.hasNext())
-				if (i.next().purgeTime.isBefore(purgeTime))
-					i.remove();
+			// removes each entry only if it still maps to the expired value tested, so a
+			// value stored concurrently under the same key is never swept with it
+			data.values().removeIf(p -> p.purgeTime.isBefore(purgeTime));
 		}
 	}
 
@@ -142,6 +141,20 @@ public class InMemoryDataStore implements IuDataStore {
 		purgeTimer.schedule(new PurgeTask(), 1500L, 1500L);
 	}
 
+	/**
+	 * Computes the purge time for a value stored now.
+	 *
+	 * @param now time the value is stored
+	 * @param ttl time to live; {@literal null} for no expiration
+	 * @return purge time; {@link Instant#MAX} if {@code ttl} is {@literal null}
+	 */
+	static Instant purgeTime(Instant now, Duration ttl) {
+		if (ttl == null)
+			return Instant.MAX;
+		else
+			return now.plus(ttl);
+	}
+
 	@Override
 	public Iterable<IuDataStoreEntry> list() {
 		return IuIterable.map(data.keySet(), Entry::new);
@@ -160,7 +173,9 @@ public class InMemoryDataStore implements IuDataStore {
 
 		if (purgeable != null //
 				&& purgeable.purgeTime.isBefore(Instant.now())) {
-			data.remove(dkey);
+			// conditional, so a value stored concurrently by putIfAbsent() or
+			// getAndPut() after the expired one was read is left in place
+			data.remove(dkey, purgeable);
 			return null;
 		}
 
@@ -203,7 +218,7 @@ public class InMemoryDataStore implements IuDataStore {
 			this.data.remove(dkey);
 		else {
 			final var now = Instant.now();
-			this.data.put(dkey, new PurgeableData(value, now, now.plus(ttl)));
+			this.data.put(dkey, new PurgeableData(value, now, purgeTime(now, ttl)));
 		}
 	}
 
@@ -214,7 +229,7 @@ public class InMemoryDataStore implements IuDataStore {
 
 		final var dkey = new Key(key);
 		final var now = Instant.now();
-		final var candidate = new PurgeableData(value, now, now.plus(ttl));
+		final var candidate = new PurgeableData(value, now, purgeTime(now, ttl));
 
 		// merge() calls the remapping function only when an entry is already present,
 		// so a fresh key is stored as candidate without it running at all; either way
@@ -240,7 +255,7 @@ public class InMemoryDataStore implements IuDataStore {
 		// either runs entirely before or entirely after, never interleaved with it
 		this.data.compute(dkey, (k, current) -> {
 			previous[0] = (current != null && !current.purgeTime.isBefore(now)) ? current : null;
-			return new PurgeableData(value, now, now.plus(ttl));
+			return new PurgeableData(value, now, purgeTime(now, ttl));
 		});
 
 		return previous[0] == null ? null : previous[0].data;

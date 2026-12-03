@@ -117,26 +117,79 @@ final class Values {
 	 * decimal that round-trips the binary value rather than its exact binary
 	 * expansion.
 	 * </p>
-	 * 
+	 *
+	 * <p>
+	 * A value that is numeric in kind but has no finite decimal value &mdash; NaN,
+	 * an infinity, or text that is not a decimal numeral &mdash; yields null rather
+	 * than throwing. Such a value is invalid input rather than a declaration error,
+	 * so a constraint reports it as a violation, as the Jakarta Validation
+	 * reference implementation does; {@link #compare(Object, BigDecimal)} still
+	 * orders the infinities.
+	 * </p>
+	 *
 	 * @param value {@link Number} or a {@link CharSequence} holding a decimal
 	 *              numeral
-	 * @return equivalent {@link BigDecimal}
-	 * @throws UnsupportedOperationException if {@code value} is not numeric
-	 * @throws NumberFormatException         if {@code value} is text that is not a
-	 *                                       decimal numeral
+	 * @return equivalent {@link BigDecimal}; null if {@code value} is NaN, an
+	 *         infinity, or text that is not a decimal numeral
+	 * @throws UnsupportedOperationException if {@code value} is neither a
+	 *                                       {@link Number} nor a
+	 *                                       {@link CharSequence}
 	 */
 	static BigDecimal number(Object value) {
 		if (value instanceof BigDecimal bigDecimal)
 			return bigDecimal;
 		if (value instanceof BigInteger bigInteger)
 			return new BigDecimal(bigInteger);
-		if (value instanceof Double || value instanceof Float)
-			return BigDecimal.valueOf(((Number) value).doubleValue());
+		if (value instanceof Double || value instanceof Float) {
+			final var binary = ((Number) value).doubleValue();
+			if (!Double.isFinite(binary))
+				return null;
+			return BigDecimal.valueOf(binary);
+		}
 		if (value instanceof Number number)
 			return BigDecimal.valueOf(number.longValue());
 		if (value instanceof CharSequence charSequence)
-			return new BigDecimal(charSequence.toString());
+			try {
+				return new BigDecimal(charSequence.toString());
+			} catch (NumberFormatException e) {
+				return null;
+			}
 		throw new UnsupportedOperationException(unsupported(value, "a number"));
+	}
+
+	/**
+	 * Compares a numeric value to a bound.
+	 *
+	 * <p>
+	 * Follows the Jakarta Validation reference implementation for binary floating
+	 * point: positive infinity follows every bound, negative infinity precedes
+	 * every bound, and NaN is unordered, so every numeric constraint treats it as
+	 * invalid. Text that is not a decimal numeral is likewise unordered.
+	 * </p>
+	 *
+	 * @param value {@link Number} or a {@link CharSequence} holding a decimal
+	 *              numeral
+	 * @param bound bound to compare to
+	 * @return negative, zero, or positive as {@code value} precedes, equals, or
+	 *         follows {@code bound}; null if {@code value} is NaN or text that is
+	 *         not a decimal numeral
+	 * @throws UnsupportedOperationException if {@code value} is neither a
+	 *                                       {@link Number} nor a
+	 *                                       {@link CharSequence}
+	 */
+	static Integer compare(Object value, BigDecimal bound) {
+		final var number = number(value);
+		if (number != null)
+			return number.compareTo(bound);
+
+		if (value instanceof Number binary) {
+			final var d = binary.doubleValue();
+			if (d == Double.POSITIVE_INFINITY)
+				return 1;
+			if (d == Double.NEGATIVE_INFINITY)
+				return -1;
+		}
+		return null;
 	}
 
 	/**

@@ -40,7 +40,11 @@ Migrating a call site from the old `IuValidator.validate(Type.class, value)` mea
 
 **Constraints are unioned across the type hierarchy, not resolved to the nearest declaration.** Jakarta constraints are additive: a rule on an interface method and another on the implementing method both apply. This is also what makes the model correct for a **dynamic proxy**, whose own methods carry no annotations at all — the production DTOs here are proxies of getter interfaces, so taking the nearest declaration would validate nothing. Identical declarations failing at the same path are deduplicated when the result is assembled, not when the model is built.
 
-**Property discovery deliberately mirrors `iu.client.JsonSerializer.serialize`** — `Introspector` at every level of the hierarchy, super-interfaces included, since `Introspector` walks superclasses but not super-interfaces. Keep the two in step: a generated schema must describe exactly the properties that are validated, and `JsonSerializer` is what decides what actually goes on the wire. The same walk exists a third and fourth time in `iu.dao.DaoUtils` and in `ess-sis-api`'s `OpenAPIUtils`; those already disagree with each other.
+**Property discovery deliberately mirrors the default visibility of `iu.client.BeanModel`** (what JSON-B serializes): public getters via `Introspector`, record components via `getRecordComponents()`, and public non-static, non-`transient` fields, at every level of the hierarchy, super-interfaces included, since `Introspector` walks superclasses but not super-interfaces. A getter or record accessor is read in preference to a public field of the same name; a non-public backing field contributes constraints but is never read. JSON-B binding annotations (`@JsonbTransient`, `@JsonbVisibility`) are not consulted, because this module does not depend on JSON-B. Keep the two in step: a generated schema must describe exactly the properties that are validated. The same walk exists a third and fourth time in `iu.dao.DaoUtils` and in `ess-sis-api`'s `OpenAPIUtils`; those already disagree with each other.
+
+**Values are read without `setAccessible`.** A validated type must be public and in a package exported to `iu.util.validation`; a record or field-only DTO in a non-exported package fails with an access error rather than being skipped.
+
+**A record component's constraint is collected from the component, the accessor, and the private field**, since the compiler propagates it to each place its `@Target` allows. The duplicates fail at the same path and are deduplicated when the result is assembled.
 
 **A property with no constraint and no cascade is not modeled at all**, so the walk never invokes a getter it has no rule for. Add a fixture property expecting it to be read and nothing will happen unless it carries a rule.
 
@@ -50,6 +54,8 @@ Migrating a call site from the old `IuValidator.validate(Type.class, value)` mea
 
 **`Optional` is transparent to the path.** Its contents are its single container element and keep the property's own path, so a caller sees `birthDate`, not `birthDate[0]`. Nested containers (`Optional<List<X>>`, `List<List<X>>`) are not descended.
 
+**`Optional` is unwrapped for property-level constraints**, as Jakarta Validation unwraps it by default: `@NotNull Optional<String>` rejects `Optional.empty()`, and `@Size` on an `Optional<String>` measures the text. An empty `Optional` presents `null` to its element constraints, so `Optional<@NotNull String>` also rejects `Optional.empty()`. A null `Optional` reference is absent for property-level constraints and has no element to check.
+
 **Only the default group is evaluated.** A constraint declaring no `groups()` belongs to `Default` and is kept; one naming only other groups is filtered out *when the model is built*, so it costs nothing per validation. Explicit group selection is not implemented.
 
 **A custom `@Constraint(validatedBy = ...)` annotation throws `UnsupportedOperationException`** when the model is built, rather than being ignored. A constraint that silently does nothing is the worse failure. Adding support means registering a rule in `Constraints`; that registry is the seam.
@@ -58,17 +64,17 @@ Migrating a call site from the old `IuValidator.validate(Type.class, value)` mea
 
 **Constraints refuse incompatible value types** rather than passing them. `Values` throws `UnsupportedOperationException`, and `ValidationWalk.evaluate` restates it with the offending path — `@Pattern` on an `Integer` property is a declaration error, and quietly reporting such a property as valid would hide it.
 
+**An unrepresentable number is a violation, not a declaration error.** NaN and text that is not a decimal numeral fail every numeric constraint; an infinity is ordered beyond every bound (so `+Infinity` passes `@Min` and `@Positive`) and fails `@Digits`. This follows the reference implementation and keeps a hostile input from escaping `validate()` as a `NumberFormatException`.
+
 ## Messages
 
 `src/main/resources/iu/validation/ValidationMessages.properties` holds the default templates, keyed exactly as the specification names them so each annotation's default `message` attribute resolves without redeclaration. Interpolation implements the required `{param}` substitution only.
 
 The specification's reference templates for `DecimalMin`/`DecimalMax` use an EL expression for the inclusive/exclusive wording; this module splits them into `.message` and `.exclusive.message` keys instead, which is the only reason it needs no Jakarta EL provider. If EL interpolation is ever wanted, `edu.iu.util.el.El.eval` is the natural implementation — but it would pull `iu.util.el` → `iu.util.client` → `jakarta.json` into the dependency chain, which this module deliberately avoids so that it stays usable from DTO modules carrying only `iu-java-base`.
 
-## `iu.util.type` is optional
+## No `iu.util.type` dependency
 
-`requires static iu.util.type`. Nothing uses it yet. The reflective introspector in `BeanModel` is the default and authoritative one; an `IuType`-backed backend would add hierarchy-resolved generics.
-
-Note that `requires static` alone is not sufficient protection: `edu.iu.type.spi.TypeImplementation.PROVIDER` is an eager `static final` `ServiceLoader...iterator().next()`, so the module can resolve while the *provider* is absent and the first touch throws `ExceptionInInitializerError`. Any activation probe must be guarded against `Throwable`, not just checked for class presence. Also beware that `TypeTemplate.isNative()` makes `properties()` return **silently empty** for a named module that does not `opens` its packages to `iu.util.type.impl` — a validator built on that would report a correctly annotated bean as valid.
+The reflective introspector in `BeanModel` is the only one. An `IuType`-backed backend was considered, and the optional dependency it would have needed was removed because nothing used it. If it is revisited: `edu.iu.type.spi.TypeImplementation.PROVIDER` is an eager `static final` `ServiceLoader...iterator().next()`, so the module can resolve while the *provider* is absent and the first touch throws `ExceptionInInitializerError`; and `TypeTemplate.isNative()` makes `properties()` return **silently empty** for a named module that does not `opens` its packages to `iu.util.type.impl` — a validator built on that would report a correctly annotated bean as valid.
 
 ## Testing
 

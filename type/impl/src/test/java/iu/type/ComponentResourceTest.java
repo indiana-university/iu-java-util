@@ -54,13 +54,13 @@ import org.junit.jupiter.api.Test;
 import edu.iu.IdGenerator;
 import edu.iu.test.IuTestLogger;
 import edu.iu.type.IuComponent;
-import edu.iu.type.IuMethod;
 import edu.iu.type.IuResourceKey;
 import edu.iu.type.IuType;
 import edu.iu.type.testresources.AnInterface;
 import edu.iu.type.testresources.AnInterfaceImpl;
 import edu.iu.type.testresources.AnInterfaceSerializableImpl;
 import edu.iu.type.testresources.ApplicationResource;
+import edu.iu.type.testresources.LifecycleSupport;
 import edu.iu.type.testresources.CreateProxyInterface;
 import edu.iu.type.testresources.CreateProxyInvocationHandler;
 import edu.iu.type.testresources.MultiResource;
@@ -275,16 +275,35 @@ public class ComponentResourceTest extends IuTypeTestCase {
 		final var i = new Object();
 		final var name = IdGenerator.generateId();
 		final var type = mock(TypeTemplate.class);
-		final var m = mock(IuMethod.class);
-		when(type.annotatedMethods(PostConstruct.class)).thenReturn(List.of(m));
+		final var m = mock(MethodFacade.class);
+		when(type.lifecycleMethods(PostConstruct.class)).thenReturn(List.of(m));
 		when(type.erasedClass()).thenReturn(Object.class);
 		final var res = new ComponentResource<>(false, true, 0, name, type, () -> i);
 		IuTestLogger.expect(ComponentResource.class.getName(), Level.CONFIG, "post construct exec " + m + " " + i);
-		try (final var mockIuType = mockStatic(IuType.class)) {
-			mockIuType.when(() -> IuType.of(Object.class)).thenReturn(type);
+		try (final var mockTypeFactory = mockStatic(TypeFactory.class)) {
+			mockTypeFactory.when(() -> TypeFactory.resolveRawClass(Object.class)).thenReturn(type);
 			res.postConstruct();
 		}
-		verify(m).exec(i);
+		verify(m).invoke(i);
+	}
+
+	@Test
+	public void testLifecycleSuperclassFirst() throws Exception {
+		LifecycleSupport.LOG.clear();
+		final var i = new LifecycleSupport.Middle();
+		final var res = new ComponentResource<>(false, true, 0, IdGenerator.generateId(),
+				TypeFactory.resolveRawClass(LifecycleSupport.Middle.class), () -> i);
+		IuTestLogger.allow(ComponentResource.class.getName(), Level.CONFIG);
+
+		res.postConstruct();
+		assertEquals(List.of("top init", "middle init"), LifecycleSupport.LOG);
+
+		// Top.overridden() is overridden by Middle without @PreDestroy, so neither runs;
+		// the interface default @PreDestroy is not a lifecycle callback
+		LifecycleSupport.LOG.clear();
+		res.preDestroy();
+		assertEquals(List.of("top destroy", "middle destroy"), LifecycleSupport.LOG);
+		LifecycleSupport.LOG.clear();
 	}
 
 	@Test
@@ -304,16 +323,16 @@ public class ComponentResourceTest extends IuTypeTestCase {
 		final var i = new Object();
 		final var name = IdGenerator.generateId();
 		final var type = mock(TypeTemplate.class);
-		final var m = mock(IuMethod.class);
-		when(type.annotatedMethods(PreDestroy.class)).thenReturn(List.of(m));
+		final var m = mock(MethodFacade.class);
+		when(type.lifecycleMethods(PreDestroy.class)).thenReturn(List.of(m));
 		when(type.erasedClass()).thenReturn(Object.class);
 		final var res = new ComponentResource<>(false, true, 0, name, type, () -> i);
 		IuTestLogger.expect(ComponentResource.class.getName(), Level.CONFIG, "pre destroy exec " + m + " " + i);
-		try (final var mockIuType = mockStatic(IuType.class)) {
-			mockIuType.when(() -> IuType.of(Object.class)).thenReturn(type);
+		try (final var mockTypeFactory = mockStatic(TypeFactory.class)) {
+			mockTypeFactory.when(() -> TypeFactory.resolveRawClass(Object.class)).thenReturn(type);
 			res.preDestroy();
 		}
-		verify(m).exec(i);
+		verify(m).invoke(i);
 	}
 
 	@Test

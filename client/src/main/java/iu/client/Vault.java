@@ -203,6 +203,11 @@ public final class Vault implements IuVault {
 	private final Function<Type, IuJsonAdapter<?>> valueAdapter;
 	private final IuRefreshableCache<String, JsonObject> secretCache;
 
+	// guards token and tokenExpires: the expiry check, the login replacing an
+	// expired token, and the read of the token a request sends happen under one
+	// lock, so concurrent requests neither see a token nulled between check and use
+	// nor each log in separately
+	private final Object tokenLock = new Object();
 	private String token;
 	private Instant tokenExpires;
 
@@ -452,28 +457,45 @@ public final class Vault implements IuVault {
 	}
 
 	private void authorize(HttpRequest.Builder requestBuilder) {
-		if (tokenExpires != null //
-				&& Instant.now().isAfter(tokenExpires))
-			token = null;
+		requestBuilder.header("X-Vault-Token", token());
+	}
 
-		if (token == null) {
-			// Determine which authentication method to use
-			final UnsafeConsumer<HttpRequest.Builder> authMethod;
-			if (authType == AuthType.KUBERNETES)
-				authMethod = this::kubeauth;
-			else
-				authMethod = this::approle;
+	/**
+	 * Gets the token to send with a request, logging in first if there is none or
+	 * it has expired.
+	 *
+	 * <p>
+	 * Thread-safe: concurrent callers wait for a login in progress and send the
+	 * token it obtains, rather than each logging in.
+	 * </p>
+	 *
+	 * @return Vault token
+	 */
+	String token() {
+		synchronized (tokenLock) {
+			if (tokenExpires != null //
+					&& Instant.now().isAfter(tokenExpires))
+				token = null;
 
-			final var authResponse = IuException.unchecked( //
-					() -> IuHttp.send(loginEndpoint, authMethod, IuHttp.READ_JSON_OBJECT) //
-							.getJsonObject("auth"));
+			if (token == null) {
+				// Determine which authentication method to use
+				final UnsafeConsumer<HttpRequest.Builder> authMethod;
+				if (authType == AuthType.KUBERNETES)
+					authMethod = this::kubeauth;
+				else
+					authMethod = this::approle;
 
-			tokenExpires = Instant.now().truncatedTo(ChronoUnit.SECONDS)
-					.plusSeconds(authResponse.getInt("lease_duration", 0));
-			token = authResponse.getString("client_token");
+				final var authResponse = IuException.unchecked( //
+						() -> IuHttp.send(loginEndpoint, authMethod, IuHttp.READ_JSON_OBJECT) //
+								.getJsonObject("auth"));
+
+				tokenExpires = Instant.now().truncatedTo(ChronoUnit.SECONDS)
+						.plusSeconds(authResponse.getInt("lease_duration", 0));
+				token = authResponse.getString("client_token");
+			}
+
+			return token;
 		}
-
-		requestBuilder.header("X-Vault-Token", token);
 	}
 
 }

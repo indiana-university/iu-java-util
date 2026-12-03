@@ -38,6 +38,7 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -125,7 +126,10 @@ import java.util.logging.Logger;
  * without a successful refresh. The caller waits, bounded by the call TTL. All
  * concurrent callers for the same key share one invocation and one result — or
  * one failure. On timeout the call is left running, so it can still populate
- * the cache for the callers behind it.</dd>
+ * the cache for the callers behind it. If that invocation is superseded while
+ * callers wait — by a published or embedded value, or by an invalidation — the
+ * waiting callers are served what superseded it, within the same call TTL,
+ * rather than seeing it cancelled.</dd>
  * <dt>degraded</dt>
  * <dd>A refresh failed, or could not be dispatched because the pending queue
  * was full. The last good value continues to be served, at {@code INFO}, until
@@ -202,7 +206,10 @@ import java.util.logging.Logger;
  * <p>
  * {@link IuRefreshableCacheHint#clearAll()} is the exception: it is recognized
  * by identity, and immediately after a successful call it discards every
- * pending invalidation and then clears the entire cache, both in line. A hint
+ * pending invalidation and then clears the entire cache, both in line. A value
+ * read before the clear that arrives after it — from a refresh in flight, an
+ * embedded value, or {@link #publish(Object, Object, long)} — is discarded
+ * too, as is an entry such a value was stored in concurrently. A hint
  * that merely returns true from {@code shouldClear} for every key is
  * <em>not</em> equivalent — it takes the deferred path below.
  * </p>
@@ -428,7 +435,10 @@ public class IuRefreshableCache<K, V> implements UnsafeFunction<K, V>, AutoClose
 
 				final boolean current;
 				synchronized (this) {
-					current = generation == this.generation;
+					// a clear-all raised since the backing source was read discards what
+					// that read produced, exactly as it discards an entry already cached
+					current = generation == this.generation //
+							&& readAtSeq >= clearedAtSeq.get();
 					if (current) {
 						value = result;
 						refreshedAt = Instant.now();
@@ -437,8 +447,11 @@ public class IuRefreshableCache<K, V> implements UnsafeFunction<K, V>, AutoClose
 				}
 
 				// restart the outage tolerance window from this successful refresh, so a
-				// healthy entry is never discarded while it is still being refreshed
-				if (current)
+				// healthy entry is never discarded while it is still being refreshed; a
+				// closed cache has been emptied for good, so it is not repopulated. An
+				// entry stored concurrently with a clear-all is caught when it is read,
+				// since its position in the sequence precedes the clear.
+				if (current && !closed)
 					cache.put(key, this);
 
 				return result.orElse(null);
@@ -483,6 +496,11 @@ public class IuRefreshableCache<K, V> implements UnsafeFunction<K, V>, AutoClose
 		 * entry's own monitor, so it cannot race the update it guards.
 		 * </p>
 		 *
+		 * <p>
+		 * Also declined when the value was read before the most recent clear-all,
+		 * which discards every value read before it whether or not it is cached yet.
+		 * </p>
+		 *
 		 * @param refreshedAt publication time of the result carrying this value
 		 * @param readSeq     sequence position at which that result read the backing
 		 *                    source
@@ -490,8 +508,9 @@ public class IuRefreshableCache<K, V> implements UnsafeFunction<K, V>, AutoClose
 		 * @return true if the value was published; false if it was declined as stale
 		 */
 		synchronized boolean accept(Instant refreshedAt, long readSeq, V v) {
-			if (value != null //
-					&& readSeq < this.readSeq)
+			if (readSeq < clearedAtSeq.get() //
+					|| (value != null //
+							&& readSeq < this.readSeq))
 				return false;
 
 			this.refreshedAt = refreshedAt;
@@ -622,6 +641,18 @@ public class IuRefreshableCache<K, V> implements UnsafeFunction<K, V>, AutoClose
 	private volatile boolean closed;
 
 	private final AtomicLong eventSeq = new AtomicLong();
+
+	/**
+	 * Position in the invalidation sequence of the most recent clear-all.
+	 *
+	 * <p>
+	 * Every value read before this position is discarded: an entry holding one is
+	 * cleared when it is next read, and a refresh, embedded value, or published
+	 * value carrying one is declined. Unlike a queued event this is never purged,
+	 * so it applies however long a value read before the clear takes to arrive.
+	 * </p>
+	 */
+	private final AtomicLong clearedAtSeq = new AtomicLong();
 
 	private class HintEvent {
 		private final long seq = eventSeq.incrementAndGet();
@@ -800,37 +831,42 @@ public class IuRefreshableCache<K, V> implements UnsafeFunction<K, V>, AutoClose
 	 * completion on it.
 	 * </p>
 	 *
+	 * <p>
+	 * The pool field is read once outside the lock, so a concurrent
+	 * {@link #close()} cannot null it between the test and the use. A pool is only
+	 * ever created under the lock, after confirming the cache is still open, so
+	 * none is created once {@link #close()} has released the last one.
+	 * </p>
+	 *
 	 * @param config configuration snapshot
 	 * @return thread pool
+	 * @throws IllegalStateException if this cache has been closed
 	 */
 	private ExecutorService exec(IuRefreshableCacheConfiguration config) {
-		var threads = config.getThreads();
-		var pending = config.getPending();
+		final var threads = config.getThreads();
+		final var pending = config.getPending();
 
-		final Exec current;
-		final Exec replaced;
-		if (exec == null || exec.threads != threads || exec.pending != pending)
+		var current = this.exec;
+		if (current == null || current.threads != threads || current.pending != pending) {
+			final Exec replaced;
 			synchronized (this) {
-				final var exec = this.exec;
-				if (exec == null || exec.threads != threads || exec.pending != pending) {
+				if (closed)
+					throw new IllegalStateException("Refreshable cache is closed");
 
+				current = this.exec;
+				if (current == null || current.threads != threads || current.pending != pending) {
 					// constructed before the field is reassigned, so an invalid size leaves
 					// the pool in use unchanged
-					current = new Exec(threads, pending);
-					replaced = exec;
-					this.exec = current;
-				} else {
-					current = exec;
+					final var created = new Exec(threads, pending);
+					replaced = current;
+					this.exec = current = created;
+				} else
 					replaced = null;
-				}
 			}
-		else {
-			current = exec;
-			replaced = null;
-		}
 
-		if (replaced != null)
-			replaced.pool.shutdown();
+			if (replaced != null)
+				replaced.pool.shutdown();
+		}
 
 		return current.pool;
 	}
@@ -857,6 +893,26 @@ public class IuRefreshableCache<K, V> implements UnsafeFunction<K, V>, AutoClose
 	 */
 	@Override
 	public V apply(K key) throws Throwable {
+		return apply(key, null);
+	}
+
+	/**
+	 * Resolves a potentially cached value, as {@link #apply(Object)} does.
+	 *
+	 * <p>
+	 * Run again, with the deadline of the first attempt, when the invocation a
+	 * caller was waiting on is superseded before it completes, so a caller never
+	 * observes the cancellation of an invocation it did not cancel itself, and
+	 * never waits longer in total than the call TTL it first read.
+	 * </p>
+	 *
+	 * @param key      cache key
+	 * @param deadline instant by which a caller waiting on a first load must be
+	 *                 served; null to start a new call TTL from this invocation
+	 * @return value associated with the key; null if the resolved value is null
+	 * @throws Throwable as described for {@link #apply(Object)}
+	 */
+	private V apply(K key, Instant deadline) throws Throwable {
 		if (closed)
 			throw new IllegalStateException("Refreshable cache is closed");
 
@@ -924,15 +980,29 @@ public class IuRefreshableCache<K, V> implements UnsafeFunction<K, V>, AutoClose
 			// sequence has advanced since it was read, so the common case — no write
 			// since the last read of this key — costs one comparison rather than a
 			// walk of the queue
-			if (cached.readSeq < eventSeq.get())
-				for (final var event : hintQueue)
-					if (event.seq > cached.readSeq //
-							&& event.hint.shouldClear(key)) {
-						// short-circuit on first matching clear event
-						cached.value = null;
-						clearedByHint = true;
-						break;
-					}
+			final var seq = eventSeq.get();
+			if (cached.readSeq < seq) {
+				// an entry stored concurrently with a clear-all, by a refresh or a
+				// publication that read before it, is discarded as the clear would have
+				if (cached.readSeq < clearedAtSeq.get())
+					clearedByHint = true;
+				else
+					for (final var event : hintQueue)
+						if (event.seq > cached.readSeq //
+								&& event.hint.shouldClear(key)) {
+							// short-circuit on first matching clear event
+							clearedByHint = true;
+							break;
+						}
+
+				if (clearedByHint) {
+					cached.value = null;
+					// the entry now stands where the invalidation was observed from, so the
+					// same invalidation neither clears it again on the next read nor
+					// abandons the refresh dispatched below to replace it
+					cached.readSeq = seq;
+				}
+			}
 
 			// still fresh under the refresh TTL currently in effect
 			if (cached.value != null && cached.refreshedAt.plus(refreshTtl).isAfter(now)) {
@@ -1011,7 +1081,19 @@ public class IuRefreshableCache<K, V> implements UnsafeFunction<K, V>, AutoClose
 
 		// nothing cached yet: all initial callers wait on this one invocation, which
 		// is left running on timeout so it can still populate the cache
-		final var result = await(pendingCall, callTtl, false);
+		final var waitUntil = deadline == null ? start.plus(callTtl) : deadline;
+		final V result;
+		try {
+			result = await(pendingCall, Duration.between(Instant.now(), waitUntil), false);
+		} catch (CancellationException e) {
+			// the invocation was superseded while this caller waited on it: by a value
+			// published or embedded for the key, by an invalidation, or by a refresh
+			// that replaced it after it outlived the call TTL. Each leaves either a
+			// value or a replacement invocation in its place, so the lookup is run
+			// again against that, within what remains of this caller's call TTL.
+			fine("cache-miss-superseded", key, start);
+			return apply(key, waitUntil);
+		}
 		fine("cache-miss", key, start);
 		return result;
 	}
@@ -1051,6 +1133,11 @@ public class IuRefreshableCache<K, V> implements UnsafeFunction<K, V>, AutoClose
 	 */
 	private String raise(IuCacheMap<K, CachedResult> cache, IuRefreshableCacheHint<K, V> cacheHint) {
 		if (cacheHint == IuRefreshableCacheHint.CLEAR_ALL) {
+			// advanced before anything is discarded, so a value read before this point
+			// that is published while the clear is in progress, or at any time after
+			// it, is recognized as predating the clear and is discarded too
+			clearedAtSeq.accumulateAndGet(eventSeq.incrementAndGet(), Math::max);
+
 			// drained before the cache, so an event queued concurrently with this
 			// clear survives to invalidate entries repopulated after it; every
 			// event already queued is made moot by the clear that follows
@@ -1237,11 +1324,11 @@ public class IuRefreshableCache<K, V> implements UnsafeFunction<K, V>, AutoClose
 	 */
 	@Override
 	public void close() {
-		closed = true;
-
-		// whatever pool is in use, without creating one that was never needed
+		// whatever pool is in use, without creating one that was never needed; closed
+		// under the same lock exec() creates a pool under, so none is created after
 		final Exec exec;
 		synchronized (this) {
+			closed = true;
 			exec = this.exec;
 			this.exec = null;
 		}

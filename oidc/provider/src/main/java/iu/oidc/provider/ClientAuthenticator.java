@@ -424,6 +424,46 @@ final class ClientAuthenticator {
 	}
 
 	/**
+	 * Refuses a client registration that is both public and confidential.
+	 *
+	 * <p>
+	 * A record carrying no key accepts a request presenting no credential at all,
+	 * so a client that also registers a keyed record would let anyone holding only
+	 * its {@code client_id} authenticate as it without the secret the keyed record
+	 * exists to require &mdash; through the same endpoint, or through another of
+	 * the client's endpoints wherever a request isn't bound to one by
+	 * {@code redirect_uri}. A client is one or the other, so the mix is refused as
+	 * a defective registration rather than resolved in either direction. Every
+	 * record counts, expired or not, so the refusal doesn't come and go with a
+	 * record's {@code expires}.
+	 * </p>
+	 *
+	 * @param endpoints every endpoint the client registers
+	 * @throws IllegalStateException if the client registers both a record carrying
+	 *                               a key and a record carrying none
+	 */
+	static void requireUnmixed(Iterable<? extends IuOidcClientEndpoint> endpoints) {
+		var keyed = false;
+		var keyless = false;
+		for (final var endpoint : endpoints) {
+			if (endpoint == null)
+				continue;
+
+			final var authorizations = endpoint.getAuthorizations();
+			if (authorizations != null)
+				for (final var authorization : authorizations)
+					if (authorization != null)
+						if (authorization.getJwk() == null)
+							keyless = true;
+						else
+							keyed = true;
+		}
+
+		if (keyed && keyless)
+			throw new IllegalStateException("Client registration mixes public and confidential authorization");
+	}
+
+	/**
 	 * Verifies a client assertion.
 	 *
 	 * @param authorization client authorization record

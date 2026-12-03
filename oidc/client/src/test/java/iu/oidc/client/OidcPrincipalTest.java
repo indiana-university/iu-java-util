@@ -48,6 +48,7 @@ import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.net.URI;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.logging.Level;
@@ -239,6 +240,39 @@ public class OidcPrincipalTest {
 		assertFalse(principal.hasScope(differentCase));
 		assertFalse(principal.hasScope());
 		verifyNoInteractions(verifiedAccessToken);
+	}
+
+	@Test
+	void testHasScopeNeverMatchesAnEmptyToken() {
+		final var sub = IdGenerator.generateId();
+		final var idToken = WebToken.builder().sub(sub).build();
+		for (final var granted : new String[] { "", " a", "a  b", "a\tb ", "  " }) {
+			final var principal = new OidcPrincipal(idToken, IuJson.object().add("sub", sub).build(), null, config(),
+					null, null, granted, null, null);
+
+			IuTestLogger.expect(OidcPrincipal.class.getName(), Level.INFO, "scope-deny:; " + sub);
+			IuTestLogger.expect(OidcPrincipal.class.getName(), Level.INFO, "scope-deny: ; " + sub);
+			IuTestLogger.expect(OidcPrincipal.class.getName(), Level.INFO, "scope-deny:null; " + sub);
+			assertFalse(principal.hasScope(Arrays.asList("", " ", null)), granted);
+		}
+
+		final var principal = new OidcPrincipal(idToken, IuJson.object().add("sub", sub).build(), null, config(),
+				null, null, " a\t b  ", null, null);
+		IuTestLogger.expect(OidcPrincipal.class.getName(), Level.INFO, "scope-allow:b; " + sub);
+		assertTrue(principal.hasScope("b"));
+	}
+
+	@Test
+	void testHasScopeAndRoleNull() {
+		final var sub = IdGenerator.generateId();
+		final var idToken = WebToken.builder().sub(sub).claim("roles", new String[] { "a" }, String[].class).build();
+		final var principal = new OidcPrincipal(idToken, IuJson.object().add("sub", sub).build(), null, config(), null,
+				null, "a", null, null);
+
+		assertFalse(principal.hasScope((Iterable<String>) null));
+		assertFalse(principal.hasScope((String[]) null));
+		assertFalse(principal.hasRole((Iterable<String>) null));
+		assertFalse(principal.hasRole((String[]) null));
 	}
 
 	@Test

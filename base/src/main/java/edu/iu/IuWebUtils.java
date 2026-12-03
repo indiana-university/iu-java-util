@@ -443,8 +443,9 @@ public final class IuWebUtils {
 	 * 
 	 * <p>
 	 * A URI is considered potentially suspicious if it contains a semicolon
-	 * {@code ;}, escaped slash {@code %2F} (or {@code %2f}), or an encoded
-	 * {@code .} or {@code ..} path segment.
+	 * {@code ;}, escaped slash {@code %2F} (or {@code %2f}), escaped backslash
+	 * {@code %5C} (or {@code %5c}), or an encoded {@code .} or {@code ..} path
+	 * segment.
 	 * </p>
 	 *
 	 * @param resourceUri resource {@link URI}
@@ -460,14 +461,64 @@ public final class IuWebUtils {
 		final var resourcePath = resourceUri.getRawPath();
 		if (resourcePath.indexOf(';') != -1 //
 				|| resourcePath.contains("%2f") //
-				|| resourcePath.contains("%2F"))
+				|| resourcePath.contains("%2F") //
+				|| resourcePath.contains("%5c") //
+				|| resourcePath.contains("%5C"))
 			return false;
 
-		final var normalizedResource = resourceUri.normalize().getPath();
-		return !(normalizedResource.contains("/./") //
-				|| normalizedResource.endsWith("/.") //
-				|| normalizedResource.contains("/../") //
-				|| normalizedResource.endsWith("/.."));
+		return !hasEncodedDotSegment(resourceUri);
+	}
+
+	/**
+	 * Determines whether a hierarchical {@link URI}'s path holds a dot segment that
+	 * is only visible once decoded.
+	 *
+	 * <p>
+	 * {@link URI#normalize()} works on the raw path, so it removes only literal
+	 * {@code .} and {@code ..} segments; any that remain in the decoded path were
+	 * percent-encoded, either in the segment itself ({@code %2e%2e}) or in the
+	 * slash that delimits it ({@code ..%2F}).
+	 * </p>
+	 *
+	 * @param uri hierarchical {@link URI}
+	 * @return true if the decoded normalized path contains a {@code .} or
+	 *         {@code ..} segment; else false
+	 */
+	static boolean hasEncodedDotSegment(URI uri) {
+		final var normalizedPath = uri.normalize().getPath();
+		return normalizedPath.contains("/./") //
+				|| normalizedPath.endsWith("/.") //
+				|| normalizedPath.contains("/../") //
+				|| normalizedPath.endsWith("/..");
+	}
+
+	/**
+	 * Determines whether a normalized path is equal to or beneath a normalized root
+	 * path.
+	 *
+	 * @param rootPath normalized root path
+	 * @param path     normalized path
+	 * @return true if {@code path} starts with {@code rootPath} and the break falls
+	 *         on a slash; else false
+	 */
+	static boolean isPathUnder(String rootPath, String path) {
+		final var rootPathLength = rootPath.length();
+		return path.startsWith(rootPath) //
+				&& (path.length() == rootPathLength //
+						|| rootPath.endsWith("/") //
+						|| path.charAt(rootPathLength) == '/');
+	}
+
+	/**
+	 * Decodes and normalizes the path of a hierarchical {@link URI}, treating a
+	 * backslash as a path separator as some servers do.
+	 *
+	 * @param uri hierarchical {@link URI}
+	 * @return decoded path with dot segments removed
+	 */
+	static String decodedNormalizedPath(URI uri) {
+		final var decoded = uri.getPath().replace('\\', '/');
+		return IuException.unchecked(() -> new URI(null, null, decoded, null)).normalize().getPath();
 	}
 
 	/**
@@ -479,12 +530,21 @@ public final class IuWebUtils {
 	 * </p>
 	 * 
 	 * <p>
-	 * Path comparison is handled by first normalizing both URIs, then comparing
-	 * decoded paths with {@link String#startsWith(String)} and ensuring the break
-	 * is on a slash character if normalized root's path length is different from
-	 * that of the normalized resource URI path.
+	 * A resource URI whose path contains a semicolon {@code ;} (path parameter) or
+	 * an encoded {@code .} or {@code ..} segment is never encompassed, since a
+	 * server may resolve either outside the root once it decodes the path.
 	 * </p>
-	 * 
+	 *
+	 * <p>
+	 * Path comparison is handled by first normalizing both URIs, then comparing raw
+	 * (still encoded) paths with {@link String#startsWith(String)} and ensuring the
+	 * break is on a slash character if normalized root's path length is different
+	 * from that of the normalized resource URI path. The same comparison must also
+	 * hold for the decoded paths, normalized again after decoding with backslash
+	 * treated as a separator, so an encoded slash {@code %2F} or backslash
+	 * {@code %5C} is permitted only where it cannot lead outside the root.
+	 * </p>
+	 *
 	 * @param rootUri     root {@link URI}
 	 * @param resourceUri resource {@link URI}
 	 * @return true if the root encompasses the resource; else false
@@ -504,19 +564,19 @@ public final class IuWebUtils {
 		if (!IuObject.equals(authority, resourceUri.getAuthority()))
 			return false;
 
+		if (resourceUri.getRawPath().indexOf(';') != -1 //
+				|| hasEncodedDotSegment(resourceUri))
+			return false;
+
 		if (rootUri.equals(resourceUri))
 			return true;
 
 		if (rootUri.getRawPath().isEmpty())
 			return true;
 
-		final var normalizedRoot = rootUri.normalize().getPath();
-		final var normalizedRootLength = normalizedRoot.length();
-		final var normalizedResource = resourceUri.normalize().getPath();
-		return normalizedResource.startsWith(normalizedRoot) //
-				&& (normalizedResource.length() == normalizedRootLength
-						|| normalizedRoot.charAt(normalizedRootLength - 1) == '/' //
-						|| normalizedResource.charAt(normalizedRootLength) == '/');
+		final var normalizedRoot = rootUri.normalize();
+		return isPathUnder(normalizedRoot.getRawPath(), resourceUri.normalize().getRawPath()) //
+				&& isPathUnder(normalizedRoot.getPath(), decodedNormalizedPath(resourceUri));
 	}
 
 	/**

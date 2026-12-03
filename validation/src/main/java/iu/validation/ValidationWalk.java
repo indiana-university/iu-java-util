@@ -151,7 +151,7 @@ public final class ValidationWalk {
 		final Deque<Frame> queue = new ArrayDeque<>();
 		final var path = ValidationPath.ROOT.property(name);
 
-		evaluate(rootType, element.constraints(), value, path, violations);
+		evaluate(rootType, element.constraints(), unwrap(value), path, violations);
 		descend(rootType, element, value, path, queue, violations);
 
 		return drain(rootType, queue, violations);
@@ -212,7 +212,7 @@ public final class ValidationWalk {
 			final var path = frame.path().property(property.name());
 			final var value = property.value(bean);
 
-			evaluate(rootType, property.constraints(), value, path, violations);
+			evaluate(rootType, property.constraints(), unwrap(value), path, violations);
 			descend(rootType, property, value, path, queue, violations);
 		}
 	}
@@ -234,15 +234,14 @@ public final class ValidationWalk {
 			return;
 
 		if (value instanceof Optional<?> optional) {
+			// an Optional holds exactly one container element, and is a wrapper rather
+			// than a level of the graph, so that element keeps the property path: a
+			// caller sees birthDate, not birthDate[0]. An empty Optional's element is
+			// null, so Optional<@NotNull String> rejects Optional.empty()
 			final var contained = optional.orElse(null);
-			if (contained != null) {
-				// an Optional holds exactly one container element, and is a wrapper rather
-				// than a level of the graph, so that element keeps the property path: a
-				// caller sees birthDate, not birthDate[0]
-				evaluate(rootType, property.elementConstraints(), contained, path, violations);
-				if (cascadesToElements(property))
-					queue.add(new Frame(contained, path));
-			}
+			evaluate(rootType, property.elementConstraints(), contained, path, violations);
+			if (contained != null && cascadesToElements(property))
+				queue.add(new Frame(contained, path));
 			return;
 		}
 
@@ -310,6 +309,28 @@ public final class ValidationWalk {
 	 */
 	private static boolean cascadesToElements(BeanProperty property) {
 		return property.cascade() || property.cascadeElements();
+	}
+
+	/**
+	 * Gets the value that a property's own constraints apply to.
+	 *
+	 * <p>
+	 * {@link Optional} is unwrapped, as Jakarta Validation unwraps it by default:
+	 * {@code @NotNull Optional<String>} rejects {@link Optional#empty()}, and
+	 * {@code @Size(max = 3) Optional<String>} measures the contained text. An empty
+	 * Optional and a null reference to one are both absent. Every other container
+	 * is constrained as itself, so {@code @Size} on a {@link List} still measures
+	 * the list.
+	 * </p>
+	 *
+	 * @param value property value
+	 * @return the contents of an {@link Optional}, or null if it is empty;
+	 *         otherwise {@code value} itself
+	 */
+	private static Object unwrap(Object value) {
+		if (value instanceof Optional<?> optional)
+			return optional.orElse(null);
+		return value;
 	}
 
 	/**

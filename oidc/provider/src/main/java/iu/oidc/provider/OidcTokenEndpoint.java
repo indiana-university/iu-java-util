@@ -629,6 +629,14 @@ public class OidcTokenEndpoint {
 			throw new TokenError("invalid_client", "Unregistered client_id", UNAUTHORIZED, e);
 		}
 
+		// before any credential is evaluated: a keyless record alongside a keyed one
+		// would accept no credential from a client registered to present one
+		try {
+			ClientAuthenticator.requireUnmixed(endpoints);
+		} catch (IllegalStateException e) {
+			throw new TokenError("invalid_client", e.getMessage(), UNAUTHORIZED, e);
+		}
+
 		// checked independently of redirect_uri, so a resource this client cannot
 		// serve at all is reported as such rather than as a credential failure once
 		// redirect_uri happens to rule out the one endpoint that would have matched
@@ -808,16 +816,18 @@ public class OidcTokenEndpoint {
 		final var tombstoneTtl = Objects.requireNonNull(issuer.configuration().getRefreshTokenTimeToLive(),
 				"Missing refresh token TTL");
 
-		// verified against this provider's own default signing key rather than the
-		// authenticated endpoint's registered alg: the reference is never read by
-		// anything but this provider, so it has no reason to vary with what the
-		// client's ID tokens are signed with, and a client authenticating through a
+		// verified against whichever of this provider's own signing keys the reference
+		// names, rather than the default or the authenticated endpoint's registered
+		// alg: a rotation that puts a new key first must not spend every outstanding
+		// reference. The reference is never read by anything but this provider, so
+		// it has no reason to vary with what the client's ID tokens are signed with,
+		// and a client authenticating through a
 		// different one of its own registrations than the one that issued the
 		// reference -- or a refresh token redeemed through a different endpoint than
 		// the one it descends from -- must still verify
 		try {
 			return Objects.requireNonNull(
-					grantStore.take(type, issuer.issuer(), issuer.issuerKey(), reference, tombstoneTtl),
+					grantStore.take(type, issuer.issuer(), issuer::verificationKey, reference, tombstoneTtl),
 					"Empty grant");
 		} catch (RuntimeException e) {
 			throw new TokenError("invalid_grant", "Invalid or expired " + type + " reference", BAD_REQUEST, e);
@@ -1024,7 +1034,11 @@ public class OidcTokenEndpoint {
 		// and never what was actually configured; issuing one anyway would grant an
 		// audience by omission rather than by an administrator naming it explicitly
 		if (audience.isEmpty()) {
-			LOG.fine(() -> "invalid_target; grant=" + redeemed + "; endpoint=" + endpoint);
+			// identifiers only: neither the grant nor the endpoint is appended, since a
+			// grant's toString() carries what it released and an endpoint's carries its
+			// authorization records, a shared secret among them
+			LOG.fine(() -> "token-deny:invalid-target:" + grantType + ":" + clientId + " [" + scope + "] resource="
+					+ resources);
 			throw new TokenError("invalid_target", "No resource configured for the granted scope", BAD_REQUEST);
 		}
 
@@ -1109,7 +1123,13 @@ public class OidcTokenEndpoint {
 						redeemed);
 
 			// an exchange never grants offline_access, so it never reaches this
-			if (scopes.contains(OidcClaimScopes.OFFLINE_ACCESS)) {
+			// and a refresh token's lifetime is capped by the age of the authentication it
+			// descends from, so with no record of when that was there is nothing to cap it
+			// by: none is issued rather than one the cap can't apply to. The authorization
+			// endpoint refuses such a principal before a code is issued, so this guards a
+			// grant filed some other way rather than one it would produce
+			if (scopes.contains(OidcClaimScopes.OFFLINE_ACCESS) //
+					&& redeemed.authnInstant() != null) {
 				final var authAge = Duration.between(redeemed.authnInstant(), Instant.now());
 				final var maxAge = Objects.requireNonNull(configuration.getRefreshTokenTimeToLive(),
 						"Missing refresh token TTL");

@@ -32,6 +32,7 @@
 package iu.type;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -55,10 +56,13 @@ import edu.iu.type.IuComponent.Kind;
 import edu.iu.type.IuResource;
 import edu.iu.type.IuResourceReference;
 import edu.iu.type.IuType;
+import edu.iu.type.testresources.HasPostConstructAndPreDestroy;
+import edu.iu.type.testresources.inherit.AnnotatesResourceSetterOverride;
 import edu.iu.type.testresources.inherit.ExtendsLibrary;
 import edu.iu.type.testresources.inherit.ExtendsLibraryChild;
 import edu.iu.type.testresources.inherit.GenericHolderA;
 import edu.iu.type.testresources.inherit.GenericHolderB;
+import edu.iu.type.testresources.inherit.OverridesResourceSetter;
 import edu.iu.type.testresources.inherit.ResourceHolderA;
 import edu.iu.type.testresources.inherit.ResourceHolderB;
 import edu.iu.type.testresources.inherit.ResourceHolderC;
@@ -88,6 +92,7 @@ public class InheritedResourceTest extends IuTypeTestCase {
 		values.put("genericShared", new Object());
 		values.put("genericValue", "generic value");
 		values.put("genericProp", new Object());
+		values.put("overrideProp", new Object());
 	}
 
 	private Component component(Component parent, String... classNames) {
@@ -336,6 +341,48 @@ public class InheritedResourceTest extends IuTypeTestCase {
 			assertNull(c.library);
 			assertSame(values.get("library"), e.library);
 		}
+	}
+
+	@Test
+	public void testOverriddenSetterIsNotInjected() throws Exception {
+		final var abstractHolder = Class.forName(ABSTRACT_HOLDER);
+		try (final var component = component(null,
+				names(ABSTRACT_HOLDER, OverridesResourceSetter.class, AnnotatesResourceSetterOverride.class))) {
+			assertEquals(Map.of( //
+					"shared", abstractHolder, //
+					"named", abstractHolder, //
+					"prop", abstractHolder, //
+					"overrideProp", AnnotatesResourceSetterOverride.class), referrers(component));
+			bind(component);
+
+			// overridden without @Resource: not injected
+			final var o = new OverridesResourceSetter();
+			IuType.of(OverridesResourceSetter.class).observe(o);
+			assertInjectedOnce("shared", "named");
+			assertEquals(0, o.setPropCalls);
+			assertNull(value(abstractHolder, "prop", o));
+
+			// overridden with @Resource: injected once, by the override's reference
+			final var a = new AnnotatesResourceSetterOverride();
+			IuType.of(AnnotatesResourceSetterOverride.class).observe(a);
+			assertInjectedOnce("shared", "named", "overrideProp");
+			assertEquals(1, a.setPropCalls);
+			assertSame(values.get("overrideProp"), value(abstractHolder, "prop", a));
+
+			IuType.of(OverridesResourceSetter.class).destroy(o);
+			IuType.of(AnnotatesResourceSetterOverride.class).destroy(a);
+			assertEquals(0, o.setPropCalls);
+			assertEquals(2, a.setPropCalls);
+			assertNull(value(abstractHolder, "prop", a));
+		}
+	}
+
+	@Test
+	public void testReadOnlyPropertyIsNotWriteOverridden() {
+		final var property = TypeFactory.resolveRawClass(HasPostConstructAndPreDestroy.class).property("initialized");
+		assertNull(property.write());
+		assertFalse(((DeclaredAttribute<?, ?>) property).isWriteOverridden(HasPostConstructAndPreDestroy.class));
+		assertFalse(TypeFactory.resolveRawClass(ResourceHolderA.class).field("own").isWriteOverridden(Object.class));
 	}
 
 	@Test

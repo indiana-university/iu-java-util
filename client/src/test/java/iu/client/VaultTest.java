@@ -62,6 +62,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogManager;
@@ -428,6 +429,57 @@ public class VaultTest extends IuHttpTestCase {
 			mockHttp.verify(approle, times(2));
 			mockHttp.verify(read, times(4));
 		}
+	}
+
+	@Test
+	public void testConcurrentRequestWaitsForLogin() throws Exception {
+		final var endpoint = URI.create("test:/" + IdGenerator.generateId());
+		final var loginEndpoint = URI.create("test:/" + IdGenerator.generateId());
+		final var token = IdGenerator.generateId();
+		final var props = new Properties();
+		props.setProperty("iu.vault.endpoint", endpoint.toString());
+		props.setProperty("iu.vault.secrets", IdGenerator.generateId());
+		props.setProperty("iu.vault.loginEndpoint", loginEndpoint.toString());
+		props.setProperty("iu.vault.roleId", IdGenerator.generateId());
+		props.setProperty("iu.vault.secretId", IdGenerator.generateId());
+		final var vault = Vault.of(props, IuJsonAdapter::of);
+
+		// static mocks are thread-local: the waiter has no mocked login to fall back
+		// on, so it reads a token only by waiting for the one in progress
+		final var waiterToken = new AtomicReference<String>();
+		final var waiterError = new AtomicReference<Throwable>();
+		final var waiter = new Thread(() -> {
+			try {
+				waiterToken.set(vault.token());
+			} catch (Throwable e) {
+				waiterError.set(e);
+			}
+		});
+
+		try (final var mockHttp = mockStatic(IuHttp.class)) {
+			final Verification login = () -> IuHttp.send(eq(loginEndpoint), any(), eq(IuHttp.READ_JSON_OBJECT));
+			mockHttp.when(login).thenAnswer(a -> {
+				waiter.start();
+				final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+				while (waiter.getState() != Thread.State.BLOCKED) {
+					assertTrue(System.nanoTime() < deadline, "waiter did not block on the login in progress");
+					Thread.onSpinWait();
+				}
+				return IuJson.object() //
+						.add("auth", IuJson.object() //
+								.add("lease_duration", 60) //
+								.add("client_token", token) //
+						).build();
+			});
+
+			assertEquals(token, vault.token());
+			waiter.join(5000L);
+			assertFalse(waiter.isAlive());
+			mockHttp.verify(login);
+		}
+
+		assertNull(waiterError.get());
+		assertEquals(token, waiterToken.get());
 	}
 
 	@Test

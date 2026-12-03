@@ -51,6 +51,7 @@ import javax.crypto.spec.SecretKeySpec;
 import org.junit.jupiter.api.Test;
 
 import edu.iu.IdGenerator;
+import edu.iu.IuIterable;
 import edu.iu.IuText;
 import edu.iu.client.IuJson;
 import edu.iu.crypt.WebCryptoHeader;
@@ -390,6 +391,48 @@ public class JweTest {
 				() -> Jwe.parse(IuJson.object().add("protected", protectedHeader)
 						.add("recipients", IuJson.array().add(IuJson.object())).add("header", IuJson.object())
 						.build().toString()));
+	}
+
+	@Test
+	public void testFlattenedPerRecipientHeaderRoundTrip() {
+		final var key = WebKey.builder(WebKey.Type.RAW).keyId("k1").key(WebKey.ephemeral(Algorithm.A128KW).getKey())
+				.build();
+		final var encrypted = IuJson.parse(WebEncryption.builder(Encryption.AES_128_CBC_HMAC_SHA_256)
+				.protect(Param.ENCRYPTION).addRecipient(Algorithm.A128KW).keyId("k1").key(key).encrypt("foo").toString()).asJsonObject();
+		final var unprotected = encrypted.getJsonObject("unprotected");
+		assertEquals(Algorithm.A128KW.alg, unprotected.getString("alg"));
+		assertEquals("k1", unprotected.getString("kid"));
+		assertNull(encrypted.get("header"));
+
+		// alg and kid per-recipient, the rest shared
+		final var shared = IuJson.object(unprotected);
+		shared.remove("alg");
+		shared.remove("kid");
+		final var both = IuJson.object(encrypted) //
+				.add("unprotected", shared) //
+				.add("header", IuJson.object().add("alg", Algorithm.A128KW.alg).add("kid", "k1")) //
+				.build();
+
+		// all per-recipient
+		final var headerOnly = IuJson.object(encrypted);
+		headerOnly.remove("unprotected");
+		headerOnly.add("header", unprotected);
+
+		IuTestLogger.allow("iu.crypt.Jwe", Level.FINE);
+		for (final var flattened : IuIterable.iter(both, headerOnly.build())) {
+			final var parsed = WebEncryption.parse(flattened.toString());
+			final var recipient = parsed.getRecipients().iterator().next();
+			assertEquals(Algorithm.A128KW, recipient.getHeader().getAlgorithm());
+			assertEquals("k1", recipient.getHeader().getKeyId());
+			assertEquals("foo", parsed.decryptText(key));
+
+			// writes back as it was read
+			final var serialized = parsed.toString();
+			assertEquals(flattened, IuJson.parse(serialized));
+			final var reparsed = WebEncryption.parse(serialized);
+			assertEquals("k1", reparsed.getRecipients().iterator().next().getHeader().getKeyId());
+			assertEquals("foo", reparsed.decryptText(key));
+		}
 	}
 
 	@Test

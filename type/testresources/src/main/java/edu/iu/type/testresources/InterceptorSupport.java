@@ -37,6 +37,7 @@ import java.util.List;
 import edu.iu.type.DefaultInterceptor;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
+import jakarta.annotation.Resource;
 import jakarta.interceptor.AroundConstruct;
 import jakarta.interceptor.AroundInvoke;
 import jakarta.interceptor.ExcludeClassInterceptors;
@@ -379,6 +380,11 @@ public class InterceptorSupport {
 		public void init() {
 			LOG.add("init");
 		}
+
+		@PreDestroy
+		public void close() {
+			LOG.add("close");
+		}
 	}
 
 	public static class OnMethod {
@@ -393,6 +399,10 @@ public class InterceptorSupport {
 	}
 
 	public static class OnSelf {
+		public static String staticValue() {
+			return "static";
+		}
+
 		@AroundInvoke
 		private Object self(InvocationContext ctx) throws Exception {
 			LOG.add("self");
@@ -556,6 +566,111 @@ public class InterceptorSupport {
 	public static class UsesTwo {
 		public String value() {
 			return "value";
+		}
+	}
+
+	public static class InitializedSuper {
+		@PostConstruct
+		private void superInit() {
+			LOG.add("interceptor super init");
+		}
+	}
+
+	public static class Initialized extends InitializedSuper {
+		@PostConstruct
+		void init() {
+			LOG.add("interceptor init");
+		}
+
+		@AroundInvoke
+		public Object around(InvocationContext ctx) throws Exception {
+			LOG.add("initialized " + ctx.getMethod().getName());
+			return ctx.proceed();
+		}
+
+		@PreDestroy
+		void destroy() {
+			LOG.add("interceptor destroyed");
+		}
+	}
+
+	@Interceptors(Initialized.class)
+	public static class UsesInitialized {
+		public String value() {
+			return "value";
+		}
+	}
+
+	public static class FailsOnInit {
+		@PostConstruct
+		void init() {
+			throw new IllegalStateException("failed on init");
+		}
+
+		@AroundInvoke
+		public Object around(InvocationContext ctx) throws Exception {
+			return ctx.proceed();
+		}
+	}
+
+	@Interceptors(FailsOnInit.class)
+	public static class UsesFailsOnInit {
+		public String value() {
+			return "value";
+		}
+	}
+
+	// lifecycle callback interceptor methods are not supported
+	public static class InterceptsPostConstruct {
+		@AroundInvoke
+		public Object around(InvocationContext ctx) throws Exception {
+			return ctx.proceed();
+		}
+
+		@PostConstruct
+		void postConstruct(InvocationContext ctx) throws Exception {
+			ctx.proceed();
+		}
+	}
+
+	@Interceptors(InterceptsPostConstruct.class)
+	public static class UsesInterceptsPostConstruct {
+		public String value() {
+			return "value";
+		}
+	}
+
+	public static class InterceptsPreDestroySuper {
+		@PreDestroy
+		void preDestroy(InvocationContext ctx) throws Exception {
+			ctx.proceed();
+		}
+	}
+
+	public static class InterceptsPreDestroy extends InterceptsPreDestroySuper {
+	}
+
+	public static class UsesInterceptsPreDestroy {
+		@Interceptors(InterceptsPreDestroy.class)
+		public UsesInterceptsPreDestroy() {
+		}
+	}
+
+	@Interceptors(Recording.class)
+	public static class InterceptedResource {
+		private Object resource;
+
+		public Object getResource() {
+			return resource;
+		}
+
+		@Resource
+		public void setResource(Object resource) {
+			this.resource = resource;
+		}
+
+		private String hidden() {
+			return "hidden";
 		}
 	}
 

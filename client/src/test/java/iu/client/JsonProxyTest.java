@@ -44,6 +44,7 @@ import java.lang.reflect.Proxy;
 
 import org.junit.jupiter.api.Test;
 
+import edu.iu.IdGenerator;
 import edu.iu.client.IuJson;
 import edu.iu.client.IuJsonAdapter;
 import edu.iu.client.IuJsonPropertyNameFormat;
@@ -155,7 +156,14 @@ public class JsonProxyTest {
 		final var data2 = IuJson.wrap(IuJson.object().add("foo", "baz").build(), JsonBackedInterface.class);
 		final var data3 = IuJson.wrap(IuJson.object().add("foo", "baz").build(), JsonBackedInterface.class);
 		assertEquals("bar", data.getFoo());
-		assertEquals(foobar.toString(), IuJson.parse(data.toString()).toString());
+		// names properties, never their values
+		assertEquals("JsonBackedInterface[foo]", data.toString());
+		final var secret = IdGenerator.generateId();
+		final var withSecret = IuJson.wrap(IuJson.object().add("foo", "bar").add("k", secret).build(),
+				JsonBackedInterface.class);
+		assertEquals("JsonBackedInterface[foo, k]", withSecret.toString());
+		assertFalse(withSecret.toString().contains(secret));
+		assertFalse(withSecret.toString().contains("bar"));
 		assertEquals(foobar.hashCode(), data.hashCode());
 		assertNotEquals(data, data2);
 		assertNotEquals(data, null);

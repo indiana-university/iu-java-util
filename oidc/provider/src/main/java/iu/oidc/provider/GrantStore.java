@@ -36,6 +36,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -43,6 +44,8 @@ import edu.iu.IuBadRequestException;
 import edu.iu.IuDataStore;
 import edu.iu.IuDigest;
 import edu.iu.IuText;
+import edu.iu.crypt.WebCryptoHeader;
+import edu.iu.crypt.WebEncryption;
 import edu.iu.crypt.WebEncryption.Encryption;
 import edu.iu.crypt.WebKey;
 import edu.iu.crypt.WebKey.Algorithm;
@@ -303,7 +306,11 @@ public final class GrantStore {
 	 * @param type      reference type, either {@link #CODE} or {@link #REFRESH}
 	 * @param issuer    this provider's issuer identifier, which the token must name
 	 *                  as both issuer and audience
-	 * @param issuerKey    key the grant was signed with
+	 * @param issuerKeys   resolves the key the grant was signed with from the
+	 *                     {@code kid} its signature names, or {@code null} when it
+	 *                     names none; selected by key ID rather than fixed, so a
+	 *                     reference signed before a key rotation still verifies
+	 *                     while the key that signed it remains configured
 	 * @param reference    reference presented by the client
 	 * @param tombstoneTtl how long a spent reference is remembered, which bounds
 	 *                     the window a replay is still detectable in; at least as
@@ -315,7 +322,8 @@ public final class GrantStore {
 	 *                               against this provider's issuer, audience, and
 	 *                               expiry
 	 */
-	public OidcGrant take(String type, URI issuer, WebKey issuerKey, String reference, Duration tombstoneTtl) {
+	public OidcGrant take(String type, URI issuer, Function<String, WebKey> issuerKeys, String reference,
+			Duration tombstoneTtl) {
 		final byte[] secretKey;
 		try {
 			secretKey = IuText.base64Url(Objects.requireNonNull(reference));
@@ -333,6 +341,12 @@ public final class GrantStore {
 		// verification so that stays true either way
 		final var stored = store.getAndPut(key, SPENT, tombstoneTtl);
 		if (stored == null) {
+			// nothing was ever filed here, or it expired, so there is no reference whose
+			// replay a tombstone could reveal. Leaving one behind would let anyone with a
+			// public client_id grow the store by one entry per random guess, so remove
+			// it. A concurrent guess at the same key reads the tombstone in between and
+			// is refused as a replay with no family to revoke, which costs nothing
+			store.put(key, null);
 			LOG.info(() -> "grant-reject:unknown:" + type);
 			throw new IuBadRequestException("invalid_grant; Unknown or expired " + type + " reference");
 		}
@@ -356,8 +370,13 @@ public final class GrantStore {
 
 		final WebToken token;
 		try {
-			token = WebToken.decryptAndVerify(IuText.utf8(stored), issuerKey,
-					WebKey.builder(Type.RAW).key(secretKey).build());
+			// decrypted before the signing key is chosen, since the kid naming it is in
+			// the signature's protected header, inside the ciphertext. Naming a key only
+			// picks a candidate; it does not make the signature verify against it
+			final var signed = WebEncryption.parse(IuText.utf8(stored))
+					.decryptText(WebKey.builder(Type.RAW).key(secretKey).build());
+			final var issuerKey = issuerKeys.apply(WebCryptoHeader.getProtectedHeader(signed).getKeyId());
+			token = WebToken.verify(signed, issuerKey);
 			token.validateClaims(issuer, issuer, Duration.between(token.getIssuedAt(), token.getExpires()));
 		} catch (Exception e) {
 			// the entry was ours to read, so a failure here is a tampered or misdirected

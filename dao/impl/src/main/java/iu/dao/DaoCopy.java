@@ -31,6 +31,7 @@
  */
 package iu.dao;
 
+import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -77,12 +78,27 @@ import edu.iu.IuException;
  * matters because a mapped column need not have one.</dd>
  * </dl>
  *
+ * <h2>How deep a copy goes</h2>
+ *
  * <p>
- * Every copy is shallow, as {@link Object#clone()} is: an entity holding a
- * mutable object in a field shares that object with its copy. Mapped columns
- * materialize as strings, numbers, and dates, so this is normally the whole
- * story, but an entity that hangs a mutable structure off a transient field
- * still shares it.
+ * The field-by-field copy also copies the mutable values a mapped column
+ * materializes as: a {@link java.util.Date} of any kind, including
+ * {@link java.sql.Timestamp}, and an array, such as a {@code byte[]} or
+ * {@code char[]} column, are {@link #copyValue(Object) copied} rather than
+ * shared, so a reader that modifies one in place leaves the cached row alone.
+ * Anything else is shared with the copy: strings, numbers, {@link java.net.URI}
+ * and {@link java.time} values are immutable, but an entity that hangs some
+ * other mutable structure off a field, mapped or transient, shares it.
+ * </p>
+ *
+ * <p>
+ * Of the rows that are not copied at all: an interface-mapped row answers its
+ * getters with copies of those same mutable values, so it is immutable in fact
+ * and not only in form. A record is shared as it stands, mutable components and
+ * all, since {@link edu.iu.dao.IuDao} cannot materialize one and a record
+ * reaches this cache only from the caller's own write. An entity with a public
+ * {@code clone()} copies as deeply as that method does, which is the entity's
+ * responsibility.
  * </p>
  */
 final class DaoCopy {
@@ -201,10 +217,42 @@ final class DaoCopy {
 		return entity -> IuException.unchecked(() -> {
 			final var copy = constructor.newInstance();
 			for (final var field : fields)
-				field.set(copy, field.get(entity));
+				field.set(copy, copyValue(field.get(entity)));
 
 			return copy;
 		});
+	}
+
+	/**
+	 * Copies one value held by a row, when it is a mutable value a column
+	 * materializes as.
+	 *
+	 * <p>
+	 * A {@link java.util.Date}, of whatever subclass, is cloned, which keeps its
+	 * class and, for a {@link java.sql.Timestamp}, its nanoseconds. An array is
+	 * cloned, and an array of references has each element copied the same way, so
+	 * a nested array or a date held in one is not shared either. Anything else is
+	 * returned as it is.
+	 * </p>
+	 *
+	 * @param value value; may be null
+	 * @return copy of a date or array; otherwise {@code value}
+	 */
+	static Object copyValue(Object value) {
+		if (value instanceof java.util.Date date)
+			return date.clone();
+
+		if (value == null //
+				|| !value.getClass().isArray())
+			return value;
+
+		final var length = Array.getLength(value);
+		final var copy = Array.newInstance(value.getClass().getComponentType(), length);
+		System.arraycopy(value, 0, copy, 0, length);
+		if (copy instanceof Object[] elements)
+			for (var i = 0; i < length; i++)
+				elements[i] = copyValue(elements[i]);
+		return copy;
 	}
 
 	/**

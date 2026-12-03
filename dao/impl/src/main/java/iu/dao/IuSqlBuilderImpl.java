@@ -39,10 +39,12 @@ import java.util.Collection;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 import edu.iu.IuIterable;
 import edu.iu.IuObject;
@@ -95,21 +97,167 @@ public class IuSqlBuilderImpl implements IuSqlBuilder {
 		return EntityMetaData.of(entityClass).getSelectStatement(props, where, null, false);
 	}
 
+	/**
+	 * Resolves a key-parameter name to the mapped column it names.
+	 *
+	 * <p>
+	 * A parameter name is never emitted as SQL. It must name a mapped property, or
+	 * the physical column of one, and the reference emitted is the mapping's own.
+	 * </p>
+	 *
+	 * @param entity entity metadata
+	 * @param name   property or column name
+	 * @return mapped column
+	 * @throws IllegalArgumentException if the name is neither
+	 */
+	private static ColumnMetaData requireColumn(EntityMetaData entity, String name) {
+		final var column = entity.resolveColumn(name);
+		if (column == null)
+			throw new IllegalArgumentException(
+					"Unknown property or column " + name + " for " + entity.entityClass.getName());
+		return column;
+	}
+
+	/**
+	 * Brings the parameters of a load to the canonical form a write of the same row
+	 * names it by.
+	 *
+	 * <p>
+	 * A write names a row by {@link #getForSql(Object, String)} of each primary-key
+	 * property. A load may name the same row by a column name instead of a
+	 * property, by an {@link Integer} for a {@code long} key, by a URI's text, and
+	 * so on. Each parameter is resolved to its column, converted to the member's
+	 * type as a value read from the database would be, and prepared for binding as
+	 * {@link #getForSql(Object, String)} prepares it. Trailing blanks are dropped
+	 * from a value bound to a column declared fixed-width {@code CHAR}, which pads
+	 * what it stores.
+	 * </p>
+	 *
+	 * <p>
+	 * The canonical value must bind the same as the value it was derived from, so
+	 * a read by the canonical parameters finds what a read by the original ones
+	 * would. A parameter that fails that, or cannot be converted, or is null or a
+	 * collection, leaves the parameters without a canonical form, as does any set
+	 * of parameters that is not exactly the primary key.
+	 * </p>
+	 *
+	 * @param entityClass entity type
+	 * @param idParams    load parameters, by property or column name
+	 * @return canonical parameters by primary-key property name, in mapping order;
+	 *         null when there is no canonical form
+	 * @throws IllegalArgumentException if a parameter names no mapped property or
+	 *                                  column
+	 */
+	Map<String, Object> canonicalKey(Class<?> entityClass, Map<String, ?> idParams) {
+		final var entity = EntityMetaData.of(entityClass);
+		final Map<String, Object> byProperty = new LinkedHashMap<>();
+		for (final var entry : idParams.entrySet()) {
+			final var column = requireColumn(entity, entry.getKey());
+			if (column.id == null)
+				return null;
+
+			final var canonical = canonicalValue(column, entry.getValue());
+			if (canonical == null //
+					|| byProperty.put(column.propertyName, canonical) != null)
+				return null;
+		}
+
+		final Map<String, Object> key = new LinkedHashMap<>();
+		for (final var idColumn : entity.idColumns) {
+			final var value = byProperty.get(idColumn.propertyName);
+			if (value == null)
+				return null;
+			key.put(idColumn.propertyName, value);
+		}
+		return key.isEmpty() ? null : key;
+	}
+
+	/**
+	 * Brings one key value to the canonical form {@link #canonicalKey(Class, Map)}
+	 * describes.
+	 *
+	 * @param column key column
+	 * @param value  value as supplied
+	 * @return canonical value; null when there is none
+	 */
+	static Object canonicalValue(ColumnMetaData column, Object value) {
+		if (value == null //
+				|| value instanceof Iterable)
+			return null;
+
+		final Object converted;
+		try {
+			converted = column.normalizeResult(value);
+		} catch (RuntimeException e) {
+			return null;
+		}
+		if (!DaoUtils.autobox(column.javaType).isInstance(converted))
+			return null;
+
+		final var canonical = column.normalizeArgument(converted);
+		if (!sameBinding(column.normalizeArgument(value), canonical))
+			return null;
+
+		if (canonical instanceof String text //
+				&& fixedChar(column))
+			return text.stripTrailing();
+		else
+			return canonical;
+	}
+
+	/**
+	 * Determines whether two prepared values bind the same.
+	 *
+	 * @param a value prepared from the parameter as supplied
+	 * @param b canonical value
+	 * @return true when equal, or both integral and numerically equal
+	 */
+	static boolean sameBinding(Object a, Object b) {
+		if (Objects.equals(a, b))
+			return true;
+		return integral(a) //
+				&& integral(b) //
+				&& ((Number) a).longValue() == ((Number) b).longValue();
+	}
+
+	/**
+	 * Determines whether a value is a whole number no wider than {@code long}.
+	 *
+	 * @param value value
+	 * @return true for a {@link Long}, {@link Integer}, {@link Short} or
+	 *         {@link Byte}
+	 */
+	static boolean integral(Object value) {
+		return value instanceof Long //
+				|| value instanceof Integer //
+				|| value instanceof Short //
+				|| value instanceof Byte;
+	}
+
+	/**
+	 * Determines whether a column is declared as fixed-width character data, which
+	 * the database pads with trailing blanks.
+	 *
+	 * @param column column
+	 * @return true when the column definition is {@code CHAR},
+	 *         {@code CHARACTER}, {@code NCHAR}, or one of those with a length
+	 */
+	static boolean fixedChar(ColumnMetaData column) {
+		return column.column != null //
+				&& FIXED_CHAR.matcher(column.column.columnDefinition().trim().toUpperCase(Locale.ROOT)).matches();
+	}
+
+	private static final Pattern FIXED_CHAR = Pattern.compile("N?CHAR(ACTER)?(\\s*\\(\\s*\\d+\\s*\\))?");
+
 	@Override
 	public Iterable<String> getBeanKeyCriteria(Class<?> entityClass, Map<String, ?> properties) {
 		final var entity = EntityMetaData.of(entityClass);
 		return IuIterable.map(properties.entrySet(), entry -> {
-			final var column = entity.columns.get(entry.getKey());
-
-			final String reference;
-			if (column != null)
-				reference = column.reference();
-			else
-				reference = DaoUtils.normalizeName(entry.getKey());
+			final var column = requireColumn(entity, entry.getKey());
+			final var reference = column.reference();
 
 			if (entry.getValue() == null)
-				if (column != null //
-						&& column.spaceForNull)
+				if (column.spaceForNull)
 					return reference + " = ' '";
 				else
 					return reference + " IS NULL";
@@ -150,15 +298,10 @@ public class IuSqlBuilderImpl implements IuSqlBuilder {
 			if (value == null)
 				continue;
 
-			final var column = entity.resolveColumn(entry.getKey());
+			final var column = requireColumn(entity, entry.getKey());
 			if (value instanceof Iterable i)
 				for (final var v : i)
-					if (column == null)
-						args.add(v);
-					else
-						args.add(column.normalizeArgument(v));
-			else if (column == null)
-				args.add(value);
+					args.add(column.normalizeArgument(v));
 			else
 				args.add(column.normalizeArgument(value));
 		}

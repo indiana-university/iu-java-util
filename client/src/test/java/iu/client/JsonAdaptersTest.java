@@ -46,6 +46,7 @@ import java.lang.reflect.Type;
 import java.math.BigInteger;
 import java.util.EnumMap;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
@@ -60,6 +61,7 @@ import org.junit.jupiter.api.Test;
 
 import edu.iu.client.IuJson;
 import edu.iu.client.IuJsonAdapter;
+import edu.iu.client.IuJsonSerializationOptions;
 import iu.client.StreamingJsonAdaptersTest.Letter;
 import iu.client.StreamingJsonAdaptersTest.TypeRef;
 import jakarta.json.JsonArray;
@@ -270,6 +272,37 @@ public class JsonAdaptersTest {
 				() -> adapter(Map.class).toJson(Map.of(List.of(1), 1)));
 		assertEquals("key " + List.of(1).getClass().getName() + " has no text form; converts to ARRAY",
 				structured.getMessage());
+	}
+
+	/** Declares its own value parameter first, and supplies Map's key itself. */
+	public static class ValueFirstMap<V> extends HashMap<String, V> {
+		private static final long serialVersionUID = 1L;
+	}
+
+	@Test
+	@SuppressWarnings({ "rawtypes", "unchecked" })
+	public void testMapTypesResolveAgainstMap() {
+		// key and value are Map's arguments, not type's by position: Thread is
+		// ValueFirstMap's value, so it isn't read as the key, and the type itself
+		// is what has no conversion
+		final var valueFirst = new TypeRef<ValueFirstMap<Thread>>() {
+		}.type();
+		assertEquals("Unsupported for JSON conversion: " + valueFirst, assertThrows(
+				UnsupportedOperationException.class, () -> JsonAdapters.adapt(valueFirst, null)).getMessage());
+
+		// converted as the map it extends, with String keys
+		final IuJsonAdapter subtype = IuJsonAdapter.adapt(new TypeRef<ValueFirstMap<String>>() {
+		}.type(), () -> IuJsonSerializationOptions.DEFAULT);
+		final var read = subtype.fromJson(IuJson.parse("{\"a\":\"b\"}"));
+		assertInstanceOf(ValueFirstMap.class, read);
+		assertEquals(Map.of("a", "b"), read);
+		assertEquals(IuJson.parse("{\"a\":\"b\"}"), subtype.toJson(read));
+
+		// a wildcard argument converts as its bound, as a key and as a value
+		final var wildcards = adapter(new TypeRef<Map<? extends Integer, ? extends String>>() {
+		}.type());
+		assertEquals(Map.of(1, "a"), read(wildcards, "{\"1\":\"a\"}"));
+		assertEquals("{\"1\":\"a\"}", writeBoth(wildcards, Map.of(1, "a")));
 	}
 
 	@Test

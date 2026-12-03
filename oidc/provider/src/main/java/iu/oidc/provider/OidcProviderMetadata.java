@@ -423,19 +423,62 @@ public class OidcProviderMetadata implements IuOidcProviderMetadata {
 		return metadata.getUiLocalesSupported();
 	}
 
+	/**
+	 * {@inheritDoc}
+	 *
+	 * <p>
+	 * Always false, whatever is configured: the authorization endpoint reads no
+	 * {@code claims} request parameter, so the claims released are decided by the
+	 * granted scope alone and advertising support would promise a selection that
+	 * is silently ignored.
+	 * </p>
+	 */
 	@Override
 	public boolean isClaimsParameterSupported() {
-		return metadata.isClaimsParameterSupported();
+		return false;
 	}
 
+	/**
+	 * {@inheritDoc}
+	 *
+	 * <p>
+	 * Always false, whatever is configured: the authorization endpoint reads no
+	 * {@code request} object, so advertising one would tell a relying party that
+	 * parameters it sends that way are honored when they are silently ignored.
+	 * </p>
+	 */
 	@Override
 	public boolean isRequestParameterSupported() {
-		return metadata.isRequestParameterSupported();
+		return false;
 	}
 
+	/**
+	 * {@inheritDoc}
+	 *
+	 * <p>
+	 * Always false, rather than the default of true the discovery specification
+	 * assigns an omitted value: the authorization endpoint dereferences no
+	 * {@code request_uri}.
+	 * </p>
+	 */
+	@Override
+	public boolean isRequestUriParameterSupported() {
+		return false;
+	}
+
+	/**
+	 * {@inheritDoc}
+	 *
+	 * <p>
+	 * Always false: {@link #isRequestUriParameterSupported() request_uri is never
+	 * supported}, so there is nothing to require registration of, and a
+	 * configuration claiming otherwise would advertise a requirement about a
+	 * parameter this provider doesn't read.
+	 * </p>
+	 */
 	@Override
 	public boolean isRequireRequestUriRegistration() {
-		return metadata.isRequireRequestUriRegistration();
+		return false;
 	}
 
 	@Override

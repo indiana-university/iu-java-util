@@ -182,6 +182,38 @@ public class OidcIssuer {
 	}
 
 	/**
+	 * Gets the configured key something this provider signed is verified with.
+	 *
+	 * <p>
+	 * Selected by the {@code kid} the signature names, rather than by which key
+	 * signs today, so what was signed before a key rotation still verifies for as
+	 * long as the key that signed it remains configured &mdash; a rotation that
+	 * adds a new key ahead of the old one doesn't spend every outstanding
+	 * authorization code and refresh token. A signature naming no key can only
+	 * have come from a key configured without one, so it falls back to
+	 * {@link #issuerKey() the default}.
+	 * </p>
+	 *
+	 * @param keyId {@code kid} the signature names, or {@code null} if it names
+	 *              none
+	 * @return verification key
+	 * @throws IllegalStateException if no configured key has {@code keyId}
+	 */
+	public WebKey verificationKey(String keyId) {
+		if (keyId == null)
+			return issuerKey();
+
+		final var jwks = configuration().getJwks();
+		if (jwks != null)
+			for (final var jwk : jwks)
+				if (jwk != null //
+						&& keyId.equals(jwk.getKeyId()))
+					return jwk;
+
+		throw new IllegalStateException("No issuer signing key " + keyId);
+	}
+
+	/**
 	 * Renders the JWK Set this provider publishes, which is what a relying party
 	 * verifies an issued token against.
 	 *

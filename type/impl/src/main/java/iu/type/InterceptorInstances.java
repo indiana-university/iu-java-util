@@ -123,11 +123,23 @@ final class InterceptorInstances {
 	/**
 	 * Creates an interceptor instance.
 	 *
+	 * <p>
+	 * Mirrors {@link #release(Object)}: the interceptor class's own
+	 * {@code @PostConstruct} methods run once the instance is constructed and its
+	 * resources are injected, as its {@code @PreDestroy} methods run when it is
+	 * released.
+	 * </p>
+	 *
 	 * @param interceptorClass interceptor class
-	 * @return observed instance, with resources injected
+	 * @return observed and initialized instance, with resources injected
 	 */
 	static Object create(Class<?> interceptorClass) {
-		return IuException.unchecked(() -> IuType.of(interceptorClass).constructor().exec());
+		final var type = TypeFactory.resolveRawClass(interceptorClass);
+		return IuException.unchecked(() -> {
+			final var instance = type.constructor().exec();
+			type.postConstruct(instance);
+			return instance;
+		});
 	}
 
 	/**

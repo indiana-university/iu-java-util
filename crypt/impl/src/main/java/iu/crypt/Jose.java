@@ -158,10 +158,21 @@ public final class Jose extends JsonKeyReference<Jose> implements WebCryptoHeade
 	 * @param parameterName parameter name
 	 * @return extension registered for the named parameter
 	 */
-	@SuppressWarnings("unchecked")
 	static <T> Extension<T> getExtension(String parameterName) {
-		return Objects.requireNonNull((Extension<T>) EXTENSIONS.get(parameterName),
-				"must understand extension " + parameterName);
+		return Objects.requireNonNull(findExtension(parameterName), "must understand extension " + parameterName);
+	}
+
+	/**
+	 * Finds a registered extension.
+	 *
+	 * @param <T>           parameter type
+	 * @param parameterName parameter name
+	 * @return extension registered for the named parameter; null if none is
+	 *         registered
+	 */
+	@SuppressWarnings("unchecked")
+	static <T> Extension<T> findExtension(String parameterName) {
+		return (Extension<T>) EXTENSIONS.get(parameterName);
 	}
 
 	/**

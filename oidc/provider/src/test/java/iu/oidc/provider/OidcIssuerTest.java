@@ -181,6 +181,28 @@ public class OidcIssuerTest {
 	}
 
 	@Test
+	void testAVerificationKeyIsSelectedByKeyId() {
+		// the key that signed something before a rotation is no longer first, but is
+		// still configured, so it is still what verifies it
+		final var current = key(Algorithm.ES256);
+		when(current.getKeyId()).thenReturn("current");
+		final var previous = key(Algorithm.ES256);
+		when(previous.getKeyId()).thenReturn("previous");
+		final var issuer = issuer(Arrays.asList(null, current, previous));
+
+		assertSame(previous, issuer.verificationKey("previous"));
+		assertSame(current, issuer.verificationKey("current"));
+
+		// naming no key falls back to the default signing key
+		assertSame(current, issuer.verificationKey(null));
+
+		assertEquals("No issuer signing key retired", assertThrows(IllegalStateException.class,
+				() -> issuer.verificationKey("retired")).getMessage());
+		assertEquals("No issuer signing key retired", assertThrows(IllegalStateException.class,
+				() -> issuer(null).verificationKey("retired")).getMessage());
+	}
+
+	@Test
 	void testNoKeyForAnAlgorithmNamesIt() {
 		final var issuer = issuer(List.of(key(Algorithm.ES256)));
 		assertEquals("No issuer signing key for ES384",

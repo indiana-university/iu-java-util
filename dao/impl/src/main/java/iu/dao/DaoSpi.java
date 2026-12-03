@@ -71,6 +71,6 @@ public final class DaoSpi implements IuDaoSpi {
 		final var sqlBuilder = new IuSqlBuilderImpl();
 		return new CachedDao(
 				new JdbcDao(dataSource, transactionManager, transactionSynchronizationRegistry, sqlBuilder), sqlBuilder,
-				transactionManager, transactionSynchronizationRegistry, config);
+				sqlBuilder::canonicalKey, transactionManager, transactionSynchronizationRegistry, config);
 	}
 }

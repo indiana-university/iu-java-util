@@ -432,4 +432,82 @@ public class GenericTypesTest {
 		assertSame(Integer.class, GenericTypes.item(field("mapOfStringInteger")));
 	}
 
+	static class ValueMap<V> extends HashMap<String, V> {
+		private static final long serialVersionUID = 1L;
+	}
+
+	static class KeyedList<K, V> extends ArrayList<V> {
+		private static final long serialVersionUID = 1L;
+	}
+
+	static class Names extends ArrayList<String> {
+		private static final long serialVersionUID = 1L;
+	}
+
+	static class Numbers<N extends Number> extends ArrayList<N> {
+		private static final long serialVersionUID = 1L;
+	}
+
+	static class ItemHolder<T> {
+		List<T> listOfT;
+	}
+
+	interface ItemSources {
+		ValueMap<Integer> valueMapOfInteger();
+
+		KeyedList<String, Integer> keyedListOfStringInteger();
+
+		<L extends List<Long>> L boundedByListOfLong();
+
+		<T> List<T> listOfMethodVariable();
+
+		List<? extends List<Short>> listOfExtendsListOfShort();
+
+		java.util.Optional<String> optionalOfString();
+
+		java.util.stream.Stream<Long> streamOfLong();
+
+		java.util.Iterator<Byte> iteratorOfByte();
+
+		java.util.Enumeration<Character> enumerationOfCharacter();
+	}
+
+	static Type itemSource(String name) {
+		return IuException.unchecked(() -> ItemSources.class.getMethod(name).getGenericReturnType());
+	}
+
+	@Test
+	public void testItemResolvesAgainstContainer() throws NoSuchFieldException {
+		// value argument isn't the second of the subtype's own
+		assertSame(Integer.class, GenericTypes.item(itemSource("valueMapOfInteger")));
+		// element argument isn't the first of the subtype's own
+		assertSame(Integer.class, GenericTypes.item(itemSource("keyedListOfStringInteger")));
+		// supplied by a superclass, not by a parameterized type
+		assertSame(String.class, GenericTypes.item(Names.class));
+		// type variable and wildcard are bounded first
+		final var bounded = (TypeVariable<?>) itemSource("boundedByListOfLong");
+		assertSame(Long.class, GenericTypes.item(bounded));
+		final var wildcard = ((ParameterizedType) itemSource("listOfExtendsListOfShort")).getActualTypeArguments()[0];
+		assertSame(Short.class, GenericTypes.item(wildcard));
+		// single-element containers that aren't iterable
+		assertSame(String.class, GenericTypes.item(itemSource("optionalOfString")));
+		assertSame(Long.class, GenericTypes.item(itemSource("streamOfLong")));
+		assertSame(Byte.class, GenericTypes.item(itemSource("iteratorOfByte")));
+		assertSame(Character.class, GenericTypes.item(itemSource("enumerationOfCharacter")));
+		// raw types fall back to the element parameter's bound
+		assertSame(Object.class, GenericTypes.item(ArrayList.class));
+		assertSame(Object.class, GenericTypes.item(HashMap.class));
+		assertSame(Number.class, GenericTypes.item(Numbers.class));
+		// a variable supplied from outside the container's hierarchy is left as is
+		final var listOfT = ItemHolder.class.getDeclaredField("listOfT").getGenericType();
+		assertSame(ItemHolder.class.getTypeParameters()[0], GenericTypes.item(listOfT));
+		final var listOfMethodVariable = (ParameterizedType) itemSource("listOfMethodVariable");
+		assertSame(listOfMethodVariable.getActualTypeArguments()[0], GenericTypes.item(listOfMethodVariable));
+		// wildcard argument is returned as is
+		assertInstanceOf(WildcardType.class, GenericTypes.item(field("listOfExtendsNumber")));
+		// not a container
+		assertSame(Object.class, GenericTypes.item(Source.class));
+		assertSame(Object.class, GenericTypes.item(field("nestedOfString")));
+	}
+
 }

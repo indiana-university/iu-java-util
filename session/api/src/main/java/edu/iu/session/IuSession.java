@@ -78,8 +78,8 @@ public interface IuSession {
 	 * <p>
 	 * Use {@code Strict}, {@code Lax}, or {@code None}. A {@code null} value
 	 * omits the attribute. Cookies with {@code SameSite=None} must also have the
-	 * {@code Secure} attribute, so this value should only be used with an HTTPS
-	 * resource URI.
+	 * {@code Secure} attribute, which is always written with it, so this value
+	 * should only be used with an HTTPS resource URI.
 	 *
 	 * @param sameSite {@code SameSite} attribute value, or {@code null} to omit
 	 *                 the attribute

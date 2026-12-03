@@ -34,15 +34,18 @@ package iu.saml;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -58,6 +61,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.zip.Inflater;
 import java.util.zip.InflaterOutputStream;
@@ -324,7 +328,7 @@ public class SamlServiceProviderTest {
 
 		final var sp = new SamlServiceProvider(() -> config, sessionHandler);
 
-		final var postUri = URI.create(IdGenerator.generateId());
+		final var postUri = URI.create("https://" + IdGenerator.generateId().toLowerCase() + ".example.edu/acs");
 		final var returnUri = URI.create(IdGenerator.generateId());
 		final var ssoLocation = URI.create(IdGenerator.generateId());
 
@@ -382,6 +386,96 @@ public class SamlServiceProviderTest {
 		}
 	}
 
+	@Test
+	void testInitRequiresHttps() {
+		final var sessionHandler = mock(IuSessionHandler.class);
+		final var sp = new SamlServiceProvider(null, sessionHandler);
+		final var returnUri = URI.create(IdGenerator.generateId());
+		for (final var postUri : List.of(URI.create("http://sp.example.edu/acs"),
+				URI.create("http://127.example.edu/acs"), URI.create(IdGenerator.generateId()))) {
+			assertEquals("postUri must use https, unless the host is localhost or loopback: " + postUri,
+					assertThrows(IllegalStateException.class, () -> sp.initRequest(postUri, returnUri))
+							.getMessage());
+		}
+		verify(sessionHandler, never()).create();
+	}
+
+	@Test
+	void testInitLoopback() {
+		final var entityId = IdGenerator.generateId();
+		final var config = mock(IuSamlServiceProviderMetadata.class);
+		when(config.getIdentityProviderEntityIds()).thenReturn(IuIterable.iter(entityId));
+
+		final var sessionHandler = mock(IuSessionHandler.class);
+		final var session = mock(IuSession.class);
+		when(sessionHandler.create()).thenReturn(session);
+		final var preAuth = mock(SamlPreAuthentication.class);
+		when(session.getDetail(SamlPreAuthentication.class)).thenReturn(preAuth);
+		final var setCookie = IdGenerator.generateId();
+		when(sessionHandler.store(session)).thenReturn(setCookie);
+		when(config.getMetadataTtl()).thenReturn(Duration.ofMinutes(5L));
+
+		final var sp = new SamlServiceProvider(() -> config, sessionHandler);
+		final var returnUri = URI.create(IdGenerator.generateId());
+
+		final var metadata = mock(MetadataResolver.class);
+		final var idpSso = mock(IDPSSODescriptor.class);
+		final var sso = mock(SingleSignOnService.class);
+		when(sso.getBinding()).thenReturn("urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect");
+		when(sso.getLocation()).thenReturn("https://idp.example.edu/sso");
+		when(idpSso.getSingleSignOnServices()).thenReturn(List.of(sso));
+
+		try (final var mockSp = mockStatic(SamlServiceProvider.class)) {
+			mockSp.when(() -> SamlServiceProvider.readMetadata(config)).thenReturn(metadata);
+			mockSp.when(() -> SamlServiceProvider.getIdpSSO(entityId, metadata)).thenReturn(idpSso);
+			mockSp.when(() -> SamlServiceProvider.isLoopback(any())).thenCallRealMethod();
+			for (final var postUri : List.of(URI.create("http://localhost:8080/acs"),
+					URI.create("http://127.0.0.1/acs"), URI.create("http://[::1]:8443/acs"))) {
+				final var redirect = sp.initRequest(postUri, returnUri);
+				assertEquals(setCookie, redirect.getSetCookie());
+				verify(preAuth).setPostUri(postUri);
+			}
+		}
+	}
+
+	@Test
+	void testIsLoopback() {
+		assertTrue(SamlServiceProvider.isLoopback("localhost"));
+		assertTrue(SamlServiceProvider.isLoopback("LocalHost"));
+		assertTrue(SamlServiceProvider.isLoopback("127.0.0.1"));
+		assertTrue(SamlServiceProvider.isLoopback("127.1.2.3"));
+		assertTrue(SamlServiceProvider.isLoopback("[::1]"));
+		assertTrue(SamlServiceProvider.isLoopback("[0:0:0:0:0:0:0:1]"));
+		assertTrue(SamlServiceProvider.isLoopback(URI.create("http://[::1]/").getHost()));
+
+		assertFalse(SamlServiceProvider.isLoopback(null));
+		assertFalse(SamlServiceProvider.isLoopback("localhost.example.edu"));
+		assertFalse(SamlServiceProvider.isLoopback("127.example.edu"));
+		assertFalse(SamlServiceProvider.isLoopback("128.0.0.1"));
+		assertFalse(SamlServiceProvider.isLoopback("[::2]"));
+	}
+
+	@SuppressWarnings("unchecked")
+	@Test
+	void testVerifyResponseWithoutSession() {
+		final var config = mock(IuSamlServiceProviderMetadata.class);
+		final var cookies = mock(Iterable.class);
+		final var requestAttributes = mock(IuRequestAttributes.class);
+		when(requestAttributes.getCookies()).thenReturn(cookies);
+		final var sessionHandler = mock(IuSessionHandler.class);
+		final var sp = new SamlServiceProvider(() -> config, sessionHandler);
+
+		try (final var mockSp = mockStatic(SamlServiceProvider.class)) {
+			assertEquals("Missing, expired, or already used SAML pre-authentication session",
+					assertThrows(IllegalStateException.class,
+							() -> sp.verifyResponse(requestAttributes, IdGenerator.generateId(), null))
+							.getMessage());
+		}
+		verify(sessionHandler).activate(cookies);
+		verify(sessionHandler, never()).remove(any());
+		verify(sessionHandler, never()).store(any());
+	}
+
 	@SuppressWarnings("unchecked")
 	@Test
 	void testVerifyResponseInvalid() {
@@ -429,6 +523,7 @@ public class SamlServiceProviderTest {
 
 		assertEquals(returnUri, redirect.getLocation());
 		assertEquals(setCookie, redirect.getSetCookie());
+		verify(sessionHandler).remove(cookies);
 	}
 
 	@SuppressWarnings("unchecked")
@@ -448,7 +543,13 @@ public class SamlServiceProviderTest {
 
 		final var sessionHandler = mock(IuSessionHandler.class);
 		final var session = mock(IuSession.class);
-		when(sessionHandler.activate(cookies)).thenReturn(session);
+		// stateful, as a session handler is: remove() consumes the stored session
+		final var preAuthSession = new AtomicReference<IuSession>(session);
+		when(sessionHandler.activate(cookies)).thenAnswer(a -> preAuthSession.get());
+		doAnswer(a -> {
+			preAuthSession.set(null);
+			return null;
+		}).when(sessionHandler).remove(cookies);
 
 		final var preAuth = mock(SamlPreAuthentication.class);
 		when(session.getDetail(SamlPreAuthentication.class)).thenReturn(preAuth);
@@ -532,6 +633,13 @@ public class SamlServiceProviderTest {
 
 			assertEquals(returnUri, redirect.getLocation());
 			assertEquals(setCookie, redirect.getSetCookie());
+			verify(sessionHandler).remove(cookies);
+
+			// replaying the same SAMLResponse with the same cookie finds no session
+			assertEquals("Missing, expired, or already used SAML pre-authentication session",
+					assertThrows(IllegalStateException.class,
+							() -> sp.verifyResponse(requestAttributes, samlResponse, relayState)).getMessage());
+			assertEquals(1, mockSamlResponseValidator.constructed().size());
 		}
 	}
 

@@ -77,6 +77,7 @@ import edu.iu.IdGenerator;
 import edu.iu.IuIterable;
 import edu.iu.IuText;
 import edu.iu.client.IuHttp;
+import edu.iu.client.IuJson;
 import edu.iu.crypt.EphemeralKeys;
 import edu.iu.crypt.PemEncoded;
 import edu.iu.crypt.WebCertificateReference;
@@ -180,6 +181,51 @@ public class JwkTest extends CryptImplTestCase {
 			assertEquals(WebKey.verify(key), wellKnown.getPublicKey());
 			assertEquals(wellKnown, wellKnown.wellKnown());
 		}
+	}
+
+	@Test
+	public void testECFixedLength() {
+		for (final var type : Set.of(Type.EC_P256, Type.EC_P384, Type.EC_P521)) {
+			final var length = Jws.componentLength(type);
+			// P-521's 66 octets carry one bit in the first; a key whose values
+			// all have it set is rare
+			KeyPair pair;
+			java.security.interfaces.ECPublicKey pub;
+			java.security.interfaces.ECPrivateKey priv;
+			do {
+				pair = EphemeralKeys.ec(WebKey.algorithmParams(type.algorithmParams));
+				pub = (java.security.interfaces.ECPublicKey) pair.getPublic();
+				priv = (java.security.interfaces.ECPrivateKey) pair.getPrivate();
+			} while (type.equals(Type.EC_P521) //
+					&& pub.getW().getAffineX().bitLength() > 520 //
+					&& pub.getW().getAffineY().bitLength() > 520 //
+					&& priv.getS().bitLength() > 520);
+
+			final var jwk = WebKey.builder(type).key(pair).build();
+			final var json = IuJson.parse(jwk.toString()).asJsonObject();
+			for (final var name : Set.of("x", "y", "d"))
+				assertEquals(length, IuText.base64Url(json.getString(name)).length, name);
+
+			final var parsed = WebKey.parse(jwk.toString());
+			assertEquals(jwk, parsed);
+			assertEquals(pub, parsed.getPublicKey());
+			assertEquals(priv, parsed.getPrivateKey());
+
+			// minimal-length values, as some producers write them, still parse
+			final var minimal = IuJson.object(json) //
+					.add("x", IuText.base64Url(UnsignedBigInteger.bigInt(pub.getW().getAffineX()))) //
+					.add("y", IuText.base64Url(UnsignedBigInteger.bigInt(pub.getW().getAffineY()))) //
+					.add("d", IuText.base64Url(UnsignedBigInteger.bigInt(priv.getS()))) //
+					.build();
+			assertEquals(jwk, WebKey.parse(minimal.toString()));
+		}
+	}
+
+	@Test
+	public void testFixedLengthPads() {
+		assertArrayEquals(new byte[] { 0, 0, 1, 2 }, JwkBuilder.fixedLength(BigInteger.valueOf(0x0102), 4));
+		assertArrayEquals(new byte[] { (byte) 0xff, 1 }, JwkBuilder.fixedLength(BigInteger.valueOf(0xff01), 2));
+		assertArrayEquals(new byte[3], JwkBuilder.fixedLength(BigInteger.ZERO, 3));
 	}
 
 	@Test

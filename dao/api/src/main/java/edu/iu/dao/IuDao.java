@@ -76,12 +76,16 @@ import jakarta.transaction.TransactionSynchronizationRegistry;
  * <p>
  * A DAO holds no per-call state and may be shared between threads. Reads
  * performed by {@link #loadBean(Class, Map)} and
- * {@link #searchBeans(Class, Map, boolean, int)} are cached, but only for the
- * duration of an active transaction and only in that transaction's own
- * {@link TransactionSynchronizationRegistry} resources, so cached rows can
- * never outlive the transaction that read them or leak across threads. Writes
- * through this facade evict the affected entity type; direct SQL does not, so
- * call {@link #clear()} after modifying rows by other means.
+ * {@link #searchBeans(Class, Map, boolean, int)} are cached for the duration of
+ * a transaction, active or marked rollback-only, in that transaction's own
+ * {@link TransactionSynchronizationRegistry} resources, so those cached rows
+ * can never outlive the transaction that read them or leak across threads. A
+ * DAO obtained from
+ * {@link #of(DataSource, TransactionManager, TransactionSynchronizationRegistry, Supplier)}
+ * adds a second, process-wide cache for reads made outside a transaction; see
+ * that method. Writes through this facade evict the affected entity type;
+ * direct SQL does not, so call {@link #clear()} after modifying rows by other
+ * means.
  * </p>
  *
  * @see IuSqlBuilder
@@ -136,8 +140,18 @@ public interface IuDao {
 	 * inside one is delegated, so a transaction continues to see its own writes and
 	 * a consistent view of everything else; the value it read is contributed to the
 	 * cache once the transaction commits, which costs no additional query. Writes
-	 * through the facade invalidate what they affect, also at commit. Direct SQL
-	 * does not, so call {@link #clear()} after modifying rows by other means.
+	 * through the facade invalidate what they affect, also at commit. A transaction
+	 * marked rollback-only contributes nothing. Direct SQL does not invalidate, so
+	 * call {@link #clear()} after modifying rows by other means.
+	 * </p>
+	 *
+	 * <p>
+	 * A load that finds no row is cached as such, and answered with
+	 * {@link jakarta.persistence.EntityNotFoundException} until the entry is
+	 * refreshed or a write through the facade creates the row. A read that a
+	 * write will be based on should be {@link #loadBean(Class, Map, boolean)
+	 * observed}, and a read-modify-write sequence should run in a transaction:
+	 * outside one, a cached read may be as old as the refresh TTL.
 	 * </p>
 	 *
 	 * <p>
@@ -349,6 +363,45 @@ public interface IuDao {
 	<B> B loadBean(Class<B> beanClass, Map<String, ?> idParams);
 
 	/**
+	 * Loads the one entity matching a key, optionally as stored now.
+	 *
+	 * <p>
+	 * An observed read is the read a write will be based on, such as the stored row
+	 * a save applies its input onto. It bypasses the process-wide read cache of a
+	 * DAO obtained from
+	 * {@link #of(DataSource, TransactionManager, TransactionSynchronizationRegistry, Supplier)},
+	 * whose entries may be as old as its refresh TTL, and reads through to the
+	 * database, or to the active transaction's own cache, which already holds what
+	 * the transaction itself wrote. The value it reads still refreshes the
+	 * process-wide cache. Without a process-wide cache the flag changes nothing,
+	 * which is what this default implementation does.
+	 * </p>
+	 *
+	 * <p>
+	 * Observing narrows the window for a lost update to the time between the read
+	 * and the write; only a transaction closes it, so a read-modify-write sequence
+	 * should still run in one.
+	 * </p>
+	 *
+	 * @param beanClass entity type to load
+	 * @param idParams  key values, each keyed by mapped property name or by column
+	 *                  name
+	 * @param observe   true to read the entity as stored now, bypassing any
+	 *                  process-wide read cache; false to read it as
+	 *                  {@link #loadBean(Class, Map)} does
+	 * @param <B>       entity type
+	 * @return the matching entity; never {@code null}
+	 * @throws jakarta.persistence.EntityNotFoundException  if no row matches
+	 * @throws jakarta.persistence.NonUniqueResultException if more than one row
+	 *                                                      matches
+	 * @throws NullPointerException                         if {@code idParams} is
+	 *                                                      {@code null}
+	 */
+	default <B> B loadBean(Class<B> beanClass, Map<String, ?> idParams, boolean observe) {
+		return loadBean(beanClass, idParams);
+	}
+
+	/**
 	 * Gets an unexecuted query matching an entity by key, bypassing the cache.
 	 *
 	 * @param beanClass entity type to select and materialize
@@ -378,16 +431,19 @@ public interface IuDao {
 	 * Searches for every entity matching a key.
 	 *
 	 * <p>
-	 * The observation flag is accepted for source compatibility and ignored:
-	 * tracking loaded entities for later comparison belongs to the application
-	 * lifecycle, not to this DAO. Pass the original entity to
-	 * {@link #getBeanUpdate(Object, Supplier)} to get a delta update instead.
+	 * The observation flag asks for the rows as stored now, as it does for
+	 * {@link #loadBean(Class, Map, boolean)}: it bypasses a process-wide read
+	 * cache, and changes nothing otherwise. Loaded entities are not tracked for
+	 * later comparison, which belongs to the application lifecycle, not to this
+	 * DAO; pass the original entity to {@link #getBeanUpdate(Object, Supplier)} to
+	 * get a delta update instead.
 	 * </p>
 	 *
 	 * @param beanClass entity type to search
 	 * @param idParams  key values, each keyed by mapped property name or by column
 	 *                  name
-	 * @param observe   ignored
+	 * @param observe   true to read the rows as stored now, bypassing any
+	 *                  process-wide read cache
 	 * @param <B>       entity type
 	 * @return unmodifiable matching entities, empty when none match
 	 * @throws NullPointerException if {@code idParams} is {@code null}
@@ -420,7 +476,9 @@ public interface IuDao {
 	 * @param beanClass  entity type to search
 	 * @param idParams   key values, each keyed by mapped property name or by column
 	 *                   name
-	 * @param observe    ignored; see {@link #searchBeans(Class, Map, boolean)}
+	 * @param observe    true to read the rows as stored now, bypassing any
+	 *                   process-wide read cache; see
+	 *                   {@link #searchBeans(Class, Map, boolean)}
 	 * @param maxResults maximum number of rows to read; zero for unbounded
 	 * @param <B>        entity type
 	 * @return unmodifiable matching entities, empty when none match
@@ -634,8 +692,9 @@ public interface IuDao {
 	 * loads and searches go to the database.
 	 *
 	 * <p>
-	 * Does nothing when no transaction is active, since nothing is cached outside a
-	 * transaction.
+	 * Without a process-wide read cache, does nothing when no transaction is
+	 * active, since nothing is cached outside a transaction. With one, also
+	 * discards everything it holds, at commit when a transaction is active.
 	 * </p>
 	 *
 	 * @throws IllegalStateException if the transaction status cannot be determined

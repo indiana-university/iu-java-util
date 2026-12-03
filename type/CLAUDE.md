@@ -76,6 +76,12 @@ When several supertypes provide the same inherited signature, `TypeTemplate.isMo
 
 An interceptor loaded in an isolated component references its own copy of `jakarta.interceptor`, so `InvocationContextImpl.contextFor` hands it a `Proxy` over its own `InvocationContext` type. Interceptor methods are therefore matched by the parameter type's *name*, never by `Class` identity.
 
+Only business methods are intercepted: `InterceptorChain.resolve` returns an empty chain for static and private methods and for `@PostConstruct`/`@PreDestroy` callbacks. Container operations take the non-intercepted path, `MethodFacade.invoke`: lifecycle callbacks (`TypeTemplate.lifecycleMethods`, superclass callbacks first, static and interface methods excluded — used by `TypeTemplate.destroy`, `InterceptorInstances.create`, and `ComponentResource.postConstruct`/`preDestroy`) and resource injection (`DeclaredAttribute.getDirect`/`setDirect`). Public `IuMethod.exec` and `IuProperty.get`/`set` stay intercepted. `InterceptorInstances.create` runs the interceptor's own no-argument `@PostConstruct` methods; lifecycle callback interceptor methods (`@PostConstruct`/`@PreDestroy` taking an `InvocationContext`) are unsupported and rejected when the chain resolves.
+
+### Overriding
+
+`TypeUtils.isOverridden(Method, Class)` is the one implementation of JLS §8.4.8.1 — a package-private method is overridden only from the same runtime package (package name and class loader), possibly transitively; private and static methods never are; visibility bridges don't override. `TypeTemplate.initializeMethods`, `InterceptorChain.aroundMethods`, and `PropertyFacade.isWriteOverridden` all use it; don't compare name and parameter types alone. `initializeMethods` offers a supertype's private and static methods only from the class that declares them (each supertype's `methods` already contains its own inherited copies), and never offers private or static interface methods to implementors.
+
 ### Resource injection and inheritance
 
 `IuType.observe` and `destroy` notify the `InstanceReference` subscribers of the observed type **and of every type in its hierarchy** (least specific first on observe, most specific first on destroy, after `@PreDestroy`). Containers observe on the concrete class, so a reference subscribed to a superclass reaches every subclass instance. Subscriptions belong to the raw type: a parameterized template (e.g. `Base<String>`, the hierarchy entry of `Sub extends Base<String>`) shares its erased template's subscriber set, so subscribing or observing through either form reaches the same references.
@@ -86,6 +92,7 @@ An interceptor loaded in an isolated component references its own copy of `jakar
 - Inherited from a class that is not indexed (e.g. a library superclass outside the component): referenced by each indexed subclass with no indexed class between it and the declaring class, subscribed to that subclass.
 - Declared by a class in a package not open to `iu.util.type.impl`: not introspected (see `isNative()`), so not visible and not injected.
 - Visibility bridge setters, which javac generates on a public subclass of a non-public class and annotates like the original, are skipped; the original is referenced through its declaring class.
+- A reference to a `@Resource` setter skips any instance whose runtime class overrides that setter (`ComponentResourceReference.accept`), per the platform injection rules; an override that is itself annotated gets its own reference from the overriding class.
 
 ## Test fixtures
 

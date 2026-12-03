@@ -340,7 +340,13 @@ public interface IuOidcPrincipal extends Principal {
 	 * when present, including when it is empty. When the response omits that value,
 	 * this method reads the matching entries from the verified ID token.
 	 * </p>
-	 * 
+	 *
+	 * <p>
+	 * The default releases nothing, so a principal implementation predating this
+	 * method compiles and answers deny-by-default rather than failing with
+	 * {@link AbstractMethodError}; override it to read actual details.
+	 * </p>
+	 *
 	 * @param <T>             authorization details interface type
 	 * @param detailInterface authorization details interface class used to decode
 	 *                        matching entries
@@ -348,7 +354,10 @@ public interface IuOidcPrincipal extends Principal {
 	 *                        match
 	 * @return released authorization details matching {@code type}
 	 */
-	<T extends IuAuthorizationDetails> Iterable<T> getAuthorizationDetails(Class<T> detailInterface, String type);
+	default <T extends IuAuthorizationDetails> Iterable<T> getAuthorizationDetails(Class<T> detailInterface,
+			String type) {
+		return IuIterable.empty();
+	}
 
 	/**
 	 * Gets an access token issued to this principal for use with a given remote
