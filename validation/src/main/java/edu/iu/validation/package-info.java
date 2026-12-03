@@ -81,10 +81,13 @@
  * </p>
  *
  * <p>
- * {@link java.util.Optional} is unwrapped: a property's own constraints apply
- * to its contents, so {@code @NotNull Optional<String>} rejects
- * {@link java.util.Optional#empty()}, and a constraint on its type argument
- * sees null for an empty Optional.
+ * {@link java.util.Optional} is not unwrapped by default, as the specification
+ * defines it: a constraint declared on an {@code Optional} property or target
+ * applies to the {@code Optional} itself, so {@code @NotNull Optional<String>}
+ * accepts {@link java.util.Optional#empty()} and rejects only a null reference.
+ * A constraint on its type argument sees the contained value, or null for an
+ * empty Optional, so {@code Optional<@NotBlank String>} rejects
+ * {@link java.util.Optional#empty()}.
  * </p>
  *
  * <p>

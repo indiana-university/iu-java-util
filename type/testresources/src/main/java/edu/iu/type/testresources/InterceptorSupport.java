@@ -32,7 +32,11 @@
 package edu.iu.type.testresources;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import edu.iu.type.DefaultInterceptor;
 import jakarta.annotation.PostConstruct;
@@ -596,6 +600,50 @@ public class InterceptorSupport {
 
 	@Interceptors(Initialized.class)
 	public static class UsesInitialized {
+		public String value() {
+			return "value";
+		}
+	}
+
+	// holds the first @PostConstruct until released, so a second first call on
+	// the same target overlaps creation of the interceptor instance
+	public static class Gated {
+		public static volatile CountDownLatch entered = new CountDownLatch(1);
+		public static volatile CountDownLatch release = new CountDownLatch(1);
+		public static final AtomicInteger initialized = new AtomicInteger();
+		public static final AtomicInteger destroyed = new AtomicInteger();
+		public static final List<Object> intercepted = Collections.synchronizedList(new ArrayList<>());
+
+		public static void reset() {
+			entered = new CountDownLatch(1);
+			release = new CountDownLatch(1);
+			initialized.set(0);
+			destroyed.set(0);
+			intercepted.clear();
+		}
+
+		@PostConstruct
+		void init() throws InterruptedException {
+			if (initialized.incrementAndGet() == 1) {
+				entered.countDown();
+				release.await(10, TimeUnit.SECONDS);
+			}
+		}
+
+		@AroundInvoke
+		public Object around(InvocationContext ctx) throws Exception {
+			intercepted.add(this);
+			return ctx.proceed();
+		}
+
+		@PreDestroy
+		void destroy() {
+			destroyed.incrementAndGet();
+		}
+	}
+
+	@Interceptors(Gated.class)
+	public static class UsesGated {
 		public String value() {
 			return "value";
 		}

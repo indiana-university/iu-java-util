@@ -151,7 +151,7 @@ public final class ValidationWalk {
 		final Deque<Frame> queue = new ArrayDeque<>();
 		final var path = ValidationPath.ROOT.property(name);
 
-		evaluate(rootType, element.constraints(), unwrap(value), path, violations);
+		evaluate(rootType, element.constraints(), value, path, violations);
 		descend(rootType, element, value, path, queue, violations);
 
 		return drain(rootType, queue, violations);
@@ -200,8 +200,21 @@ public final class ValidationWalk {
 	/**
 	 * Validates every constrained property of one bean.
 	 *
+	 * <p>
+	 * A property's own constraints apply to the value as read, containers
+	 * included. In particular {@link Optional} is not unwrapped, because the
+	 * specification's value extractor for it is not
+	 * {@link jakarta.validation.valueextraction.UnwrapByDefault}: a constraint
+	 * declared on an {@code Optional} property constrains the {@code Optional}, so
+	 * {@code @NotNull Optional<String>} accepts {@link Optional#empty()} and
+	 * rejects only a null reference, and a constraint with no rule for
+	 * {@code Optional}, such as {@code @Size}, is a declaration error like any
+	 * other incompatible type. Only constraints on the type argument see the
+	 * contents; see {@link #descend}.
+	 * </p>
+	 *
 	 * @param rootType   type to report as the root of the pass
-	 * @param frame      bean to validate, and the path it was reached by
+	 * @param frame     bean to validate, and the path it was reached by
 	 * @param queue      queue to add cascaded beans to
 	 * @param violations list to collect violations into
 	 */
@@ -212,7 +225,7 @@ public final class ValidationWalk {
 			final var path = frame.path().property(property.name());
 			final var value = property.value(bean);
 
-			evaluate(rootType, property.constraints(), unwrap(value), path, violations);
+			evaluate(rootType, property.constraints(), value, path, violations);
 			descend(rootType, property, value, path, queue, violations);
 		}
 	}
@@ -221,7 +234,13 @@ public final class ValidationWalk {
 	 * Applies a property value's container element constraints, and queues whatever
 	 * it cascades into.
 	 *
-	 * @param rootType   type to report as the root of the pass
+	 * <p>
+	 * An {@link Optional}'s single element is its contents, or null if it is
+	 * empty, so {@code Optional<@NotBlank String>} rejects {@link Optional#empty()};
+	 * it cascades only when present. A null reference has no elements.
+	 * </p>
+	 *
+	 * @param rootType  type to report as the root of the pass
 	 * @param property   property the value was read from
 	 * @param value      property value
 	 * @param path       path to {@code value}
@@ -236,8 +255,12 @@ public final class ValidationWalk {
 		if (value instanceof Optional<?> optional) {
 			// an Optional holds exactly one container element, and is a wrapper rather
 			// than a level of the graph, so that element keeps the property path: a
-			// caller sees birthDate, not birthDate[0]. An empty Optional's element is
-			// null, so Optional<@NotNull String> rejects Optional.empty()
+			// caller sees birthDate, not birthDate[0]. As the specification's Optional
+			// value extractor does, an empty Optional presents null to its element
+			// constraints, so Optional<@NotNull String> rejects Optional.empty().
+			// Property-level constraints have already been applied to the Optional
+			// itself, which is not unwrapped by default: @NotNull Optional<String>
+			// accepts Optional.empty() and rejects only a null reference
 			final var contained = optional.orElse(null);
 			evaluate(rootType, property.elementConstraints(), contained, path, violations);
 			if (contained != null && cascadesToElements(property))
@@ -309,28 +332,6 @@ public final class ValidationWalk {
 	 */
 	private static boolean cascadesToElements(BeanProperty property) {
 		return property.cascade() || property.cascadeElements();
-	}
-
-	/**
-	 * Gets the value that a property's own constraints apply to.
-	 *
-	 * <p>
-	 * {@link Optional} is unwrapped, as Jakarta Validation unwraps it by default:
-	 * {@code @NotNull Optional<String>} rejects {@link Optional#empty()}, and
-	 * {@code @Size(max = 3) Optional<String>} measures the contained text. An empty
-	 * Optional and a null reference to one are both absent. Every other container
-	 * is constrained as itself, so {@code @Size} on a {@link List} still measures
-	 * the list.
-	 * </p>
-	 *
-	 * @param value property value
-	 * @return the contents of an {@link Optional}, or null if it is empty;
-	 *         otherwise {@code value} itself
-	 */
-	private static Object unwrap(Object value) {
-		if (value instanceof Optional<?> optional)
-			return optional.orElse(null);
-		return value;
 	}
 
 	/**

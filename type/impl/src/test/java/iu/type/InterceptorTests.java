@@ -44,6 +44,8 @@ import static org.mockito.Mockito.when;
 
 import java.lang.ref.Reference;
 import java.util.List;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 
 import org.junit.jupiter.api.AfterEach;
@@ -69,6 +71,7 @@ import edu.iu.type.testresources.InterceptorSupport.DoublesParameters;
 import edu.iu.type.testresources.InterceptorSupport.ExcludesDefaults;
 import edu.iu.type.testresources.InterceptorSupport.ExcludesDefaultsOnMethod;
 import edu.iu.type.testresources.InterceptorSupport.FailsInInterceptor;
+import edu.iu.type.testresources.InterceptorSupport.Gated;
 import edu.iu.type.testresources.InterceptorSupport.InterceptedResource;
 import edu.iu.type.testresources.InterceptorSupport.OnClass;
 import edu.iu.type.testresources.InterceptorSupport.OnMethod;
@@ -77,6 +80,7 @@ import edu.iu.type.testresources.InterceptorSupport.Ordered;
 import edu.iu.type.testresources.InterceptorSupport.Plain;
 import edu.iu.type.testresources.InterceptorSupport.SharesData;
 import edu.iu.type.testresources.InterceptorSupport.UsesFailsOnInit;
+import edu.iu.type.testresources.InterceptorSupport.UsesGated;
 import edu.iu.type.testresources.InterceptorSupport.UsesInitialized;
 import edu.iu.type.testresources.InterceptorSupport.UsesInterceptsPostConstruct;
 import edu.iu.type.testresources.InterceptorSupport.UsesInterceptsPreDestroy;
@@ -214,6 +218,49 @@ public class InterceptorTests {
 		InterceptorSupport.LOG.clear();
 		destroy(target);
 		assertEquals(List.of("interceptor destroyed"), InterceptorSupport.LOG);
+	}
+
+	@Test
+	public void testConcurrentFirstCallCreatesOneInterceptor() throws Exception {
+		Gated.reset();
+		final var target = new UsesGated();
+		final var first = new FutureTask<>(() -> exec(target, "value"));
+		final var second = new FutureTask<>(() -> exec(target, "value"));
+		final var firstThread = new Thread(first);
+		final var secondThread = new Thread(second);
+		try {
+			firstThread.start();
+			assertTrue(Gated.entered.await(10, TimeUnit.SECONDS));
+
+			// the second call either waits for the first to finish creating the
+			// interceptor, or creates (and initializes) its own
+			secondThread.start();
+			final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+			while (Gated.initialized.get() < 2 && !isWaitingToCreate(secondThread)) {
+				assertTrue(System.nanoTime() < deadline, "second call neither waited nor initialized");
+				Thread.sleep(1);
+			}
+		} finally {
+			Gated.release.countDown();
+		}
+
+		assertEquals("value", first.get(10, TimeUnit.SECONDS));
+		assertEquals("value", second.get(10, TimeUnit.SECONDS));
+		assertEquals(1, Gated.initialized.get());
+		assertEquals(2, Gated.intercepted.size());
+		assertSame(Gated.intercepted.get(0), Gated.intercepted.get(1));
+
+		destroy(target);
+		assertEquals(1, Gated.destroyed.get());
+	}
+
+	private static boolean isWaitingToCreate(Thread thread) {
+		if (thread.getState() != Thread.State.BLOCKED)
+			return false;
+		for (final var frame : thread.getStackTrace())
+			if (frame.getClassName().equals(InterceptorChain.class.getName()) && frame.getMethodName().equals("create"))
+				return true;
+		return false;
 	}
 
 	@Test

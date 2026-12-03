@@ -243,6 +243,9 @@ public class IuValidatorTest {
 
 		public void maybe(@NotNull Optional<String> maybe) {
 		}
+
+		public void maybeText(Optional<@NotBlank String> text) {
+		}
 	}
 
 	private static Parameter parameterOf(String method, Class<?>... parameterTypes) throws Exception {
@@ -541,37 +544,46 @@ public class IuValidatorTest {
 	}
 
 	@Test
-	public void testNotNullOnAnOptionalRejectsAnEmptyOptional() {
-		final var empty = IuValidator.validate(RequiredOptional.class,
-				Beans.of(RequiredOptional.class, Map.of("getRequired", Optional.empty())));
-		assertEquals(Set.of("required @NotNull must not be null"), described(empty));
-		assertNull(empty.iterator().next().invalidValue());
-
-		final var absent = IuValidator.validate(RequiredOptional.class, Beans.of(RequiredOptional.class));
-		assertEquals(Set.of("required"), paths(absent));
-
+	public void testNotNullOnAnOptionalConstrainsTheOptionalItself() {
+		// the specification's Optional extractor is not @UnwrapByDefault, so an
+		// empty Optional is a non-null reference and satisfies @NotNull
+		assertTrue(IuValidator.validate(RequiredOptional.class,
+				Beans.of(RequiredOptional.class, Map.of("getRequired", Optional.empty()))).isValid());
 		assertTrue(IuValidator.validate(RequiredOptional.class,
 				Beans.of(RequiredOptional.class, Map.of("getRequired", Optional.of("x")))).isValid());
+
+		final var absent = IuValidator.validate(RequiredOptional.class, Beans.of(RequiredOptional.class));
+		assertEquals(Set.of("required @NotNull must not be null"), described(absent));
+		assertNull(absent.iterator().next().invalidValue());
 	}
 
 	@Test
-	public void testAPropertyConstraintOnAnOptionalAppliesToItsContents() {
-		final var tooLong = IuValidator.validate(SizedOptional.class,
-				Beans.of(SizedOptional.class, Map.of("getCode", Optional.of("abcd"))));
-		assertEquals(Set.of("code"), paths(tooLong));
-		assertEquals("abcd", tooLong.iterator().next().invalidValue());
+	public void testAPropertyConstraintWithNoRuleForOptionalIsADeclarationError() {
+		final var bean = Beans.of(SizedOptional.class, Map.of("getCode", Optional.of("abcd")));
+		final var e = assertThrows(UnsupportedOperationException.class,
+				() -> IuValidator.validate(SizedOptional.class, bean));
+		assertTrue(e.getMessage().startsWith("@Size cannot be applied to " + SizedOptional.class.getName() + ".code: "),
+				e::getMessage);
 
-		assertTrue(IuValidator.validate(SizedOptional.class,
-				Beans.of(SizedOptional.class, Map.of("getCode", Optional.of("abc")))).isValid());
-		assertTrue(IuValidator.validate(SizedOptional.class,
-				Beans.of(SizedOptional.class, Map.of("getCode", Optional.empty()))).isValid());
+		// a null reference is absent, as for any other type
+		assertTrue(IuValidator.validate(SizedOptional.class, Beans.of(SizedOptional.class)).isValid());
 	}
 
 	@Test
-	public void testAnOptionalTargetIsUnwrapped() throws Exception {
+	public void testAnOptionalTargetConstrainsTheOptionalItself() throws Exception {
 		final var parameter = parameterOf("maybe", Optional.class);
-		assertEquals(Set.of("maybe"), paths(IuValidator.validate(parameter, "maybe", Optional.empty())));
+		assertTrue(IuValidator.validate(parameter, "maybe", Optional.empty()).isValid());
 		assertTrue(IuValidator.validate(parameter, Optional.of("x")).isValid());
+		assertEquals(Set.of("maybe"), paths(IuValidator.validate(parameter, "maybe", null)));
+	}
+
+	@Test
+	public void testAnOptionalTargetPresentsItsContentsToElementConstraints() throws Exception {
+		final var parameter = parameterOf("maybeText", Optional.class);
+		assertEquals(Set.of("text"), paths(IuValidator.validate(parameter, "text", Optional.empty())));
+		assertEquals(Set.of("text"), paths(IuValidator.validate(parameter, "text", Optional.of(" "))));
+		assertTrue(IuValidator.validate(parameter, "text", Optional.of("x")).isValid());
+		assertTrue(IuValidator.validate(parameter, "text", null).isValid());
 	}
 
 	@Test

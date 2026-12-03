@@ -185,10 +185,38 @@ final class InterceptorChain {
 		return instances;
 	}
 
+	/**
+	 * Creates the interceptor instances a chain needs that a target doesn't have
+	 * yet.
+	 *
+	 * <p>
+	 * Creation runs the interceptor's constructor and {@code @PostConstruct}
+	 * methods, so it must happen at most once per target and interceptor class:
+	 * an instance created and then discarded would have been initialized, but
+	 * never destroyed. Concurrent first calls on the same target therefore
+	 * serialize on the target's instance map, and all but the first find the
+	 * instance already created.
+	 * </p>
+	 * <p>
+	 * {@link Map#computeIfAbsent(Object, java.util.function.Function)} isn't used,
+	 * because the interceptor's constructor and {@code @PostConstruct} methods are
+	 * application code, which may call an intercepted method on the same target
+	 * (e.g., through an injected resource). That call creates any instance it
+	 * needs from inside this one's creation, which a monitor permits, being
+	 * reentrant, but a mapping function updating its own map must not do.
+	 * </p>
+	 *
+	 * @param instances interceptor instances of one target, by interceptor class;
+	 *                  shared by all callers on that target
+	 * @param snapshot  resolved chain
+	 */
 	private void create(Map<Class<?>, Object> instances, Snapshot snapshot) {
 		for (final var interceptorClass : snapshot.interceptorClasses)
 			if (!instances.containsKey(interceptorClass))
-				instances.putIfAbsent(interceptorClass, InterceptorInstances.create(interceptorClass));
+				synchronized (instances) {
+					if (!instances.containsKey(interceptorClass))
+						instances.put(interceptorClass, InterceptorInstances.create(interceptorClass));
+				}
 	}
 
 	private Snapshot snapshot() {

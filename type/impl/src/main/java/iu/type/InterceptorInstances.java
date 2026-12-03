@@ -50,6 +50,11 @@ import edu.iu.type.IuType;
  * tracking never extends the life of a target; {@link #release(Object)} ends
  * the life of the interceptors explicitly when the target is destroyed.
  * </p>
+ * <p>
+ * A target has at most one instance of each interceptor class, constructed and
+ * initialized once, even when its first intercepted calls are concurrent; see
+ * {@link InterceptorChain}.
+ * </p>
  */
 final class InterceptorInstances {
 
