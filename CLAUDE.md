@@ -72,7 +72,11 @@ Prefer `--fail-at-end` for a whole-reactor run so one module's gate does not ski
 
 ### CI
 
-`.github/workflows/develop.yml` and `main.yml` run in a container with a `postgres` service (`-c max_prepared_transactions=10`) and publish javadoc plus aggregate coverage to GitHub Pages. Modules with database tests read `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, and `POSTGRES_PASSWORD` from the environment — see `dao/` and `jdbc/`.
+`.github/workflows/develop.yml`, `ephemeral-branch.yml` (`feature/**`) and `main.yml` run in a container with a `postgres` service (`-c max_prepared_transactions=10`) and publish javadoc plus aggregate coverage to GitHub Pages. Modules with database tests read `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, and `POSTGRES_PASSWORD` from the environment — see `dao/` and `jdbc/`.
+
+Each build compiles with javadoc first, then runs `mvn deploy -DdeployAtEnd=true` (develop, main) or `mvn verify` (feature), so nothing is deployed unless every module passes. Documentation is packaged whenever the compile step succeeds, even if tests fail, and published by a separate `publish-docs` job, the only job with `contents: write`. Workflows default to `contents: read`; secrets reach scripts through `env:`, never `${{ }}` inside `run:`.
+
+A release is cut by pushing a `v*` tag on a commit in `main`'s history whose POM version equals the tag without its `v`; `main.yml` refuses any other tag. Its deploy job runs in the `release` environment, which should admit only `v*` tags.
 
 ## Architecture
 
