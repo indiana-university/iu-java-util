@@ -32,6 +32,7 @@
 package iu.client;
 
 import java.beans.Introspector;
+import java.io.StringWriter;
 import java.lang.reflect.AnnotatedElement;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
@@ -44,12 +45,14 @@ import java.util.function.Supplier;
 
 import edu.iu.GenericTypes;
 import edu.iu.IuObject;
+import edu.iu.client.IuJson;
 import edu.iu.client.IuJsonAdapter;
 import edu.iu.client.IuJsonProperties;
 import edu.iu.client.IuJsonPropertyNameFormat;
 import edu.iu.client.IuJsonSerializationOptions;
 import jakarta.json.JsonObject;
 import jakarta.json.JsonValue;
+import jakarta.json.stream.JsonGenerator;
 
 /**
  * Thin invocation handler for wrapping JSON objects in a Java interface.
@@ -59,6 +62,15 @@ import jakarta.json.JsonValue;
  * its getter is first called, and keeps the result. The JSON object a proxy
  * {@link #unwrap(Object) unwraps} to is the one it wraps, or, for a proxy of
  * Java values, one generated once when first needed.
+ * </p>
+ *
+ * <p>
+ * {@link Object#toString() toString()} renders that JSON object as a
+ * pretty-printed document, every value included. This is expected behavior that
+ * downstream code relies on: an {@code IuOidcClaims} implementation, for
+ * example, satisfies its contract by wrapping the claims document, and the
+ * provider publishes the proxy's {@code toString()} as an unsigned UserInfo
+ * response.
  * </p>
  */
 public final class JsonProxy implements InvocationHandler {
@@ -293,10 +305,14 @@ public final class JsonProxy implements InvocationHandler {
 		if (methodName.equals("hashCode"))
 			return properties.toJsonObject().hashCode();
 
-		// names the properties without their values: a wrapped configuration may
-		// hold secrets, and a proxy reaches log messages through string concatenation
-		if (methodName.equals("toString"))
-			return checkResolvedValue(methodName, targetInterface.getSimpleName() + properties.names());
+		// renders the whole document, values included: downstream code publishes a
+		// proxy's toString() as the JSON it wraps (see class javadoc)
+		if (methodName.equals("toString")) {
+			final var writer = new StringWriter();
+			IuJson.PROVIDER.createWriterFactory(Map.of(JsonGenerator.PRETTY_PRINTING, true)).createWriter(writer)
+					.write(properties.toJsonObject());
+			return checkResolvedValue(methodName, writer.toString());
+		}
 
 		// named as Introspector names them, so a getter reads the key JsonSerializer
 		// writes for it

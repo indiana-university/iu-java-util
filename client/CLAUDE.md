@@ -28,6 +28,7 @@ Only `edu.iu.client` is exported. Anything an application must name — config p
 - **Options are read per conversion.** Anything an option affects dispatches at conversion time (`OptionsSwitch`, `BinaryJsonAdapter.of(Supplier)`), never at adapter creation, so a captured adapter observes a reconfiguration.
 - **Pre-7.1 behavior stays restorable.** A change to an IU default gets an `IuJsonSerializationOptions` setting that restores it, included in `LEGACY`.
 - **`IuJson.add` always omits nulls**, whatever the options: the JOSE writers and Vault merge patch, where JSON null deletes a key, rely on it. A value wrapped by `IuJson.wrap` writes back as its source object verbatim.
+- **A wrapped value's `toString()` is the pretty-printed JSON document, secrets included.** This is load-bearing downstream (`IuOidcClaims` implementations publish it as the UserInfo body), so do not redact it; the risk is documented in `IuJson.wrap` javadoc instead.
 
 ## JSON-B provider internals
 

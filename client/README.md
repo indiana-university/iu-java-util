@@ -92,6 +92,8 @@ The conversion for a type that reads from a JSON array is an `IuJsonArrayAdapter
 
 `IuJson.wrap(object, Interface.class)` wraps a JSON object in an interface: each getter reads its property when first called, and keeps the value. A wrapped value writes back as its source object, unknown properties included, so data handled through a stub interface keeps what the stub doesn't declare. A default method answers for a property the object doesn't have.
 
+A wrapped value's `toString()` renders the whole JSON document, values included. Downstream code relies on this: an `IuOidcClaims` implementation wraps its claims document, and the OIDC provider publishes that `toString()` as an unsigned UserInfo response. A wrapper holding secrets exposes them wherever it becomes a string, so never log one or concatenate it into a message.
+
 ### `IuJsonProperties`
 
 An `IuJsonProperties` indexes the properties of one JSON object and converts each only when it is read. It resolves a property from values already read, then raw JSON captured from an object or parser, then a parser still inside the object: a read pulls forward, converting the property asked for straight from the parser, and captures the properties it passes over raw.
