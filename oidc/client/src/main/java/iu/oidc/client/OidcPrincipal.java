@@ -207,6 +207,12 @@ public class OidcPrincipal implements IuOidcPrincipal {
 			claimedRoles = IuIterable.iter(rolesClaim);
 
 		for (final var role : roles) {
+			// a null role names nothing to grant: denied, never dereferenced
+			if (role == null) {
+				LOG.info(() -> "role-deny:null; " + getName());
+				continue;
+			}
+
 			var configured = false;
 			if (configuredRoles != null)
 				for (final var configuredRole : configuredRoles)
@@ -220,8 +226,9 @@ public class OidcPrincipal implements IuOidcPrincipal {
 				continue;
 			}
 
+			// a null entry in the roles claim matches nothing
 			for (final var claimedRole : claimedRoles)
-				if (claimedRole.equalsIgnoreCase(role)) {
+				if (role.equalsIgnoreCase(claimedRole)) {
 					LOG.info(() -> "role-allow:" + role + "; " + getName());
 					return true;
 				}

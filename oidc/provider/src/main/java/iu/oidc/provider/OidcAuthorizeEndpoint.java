@@ -310,18 +310,20 @@ public class OidcAuthorizeEndpoint {
 		final var issuerUri = issuer.issuer();
 		final var resources = requestedResources(request, endpoint, issuerUri, scopes);
 
+		// a request with no scope asks for nothing, whether or not it names a resource:
+		// the token endpoint derives the audience from the granted scope, so the code
+		// would spend itself on invalid_target. Checked first so a request missing the
+		// parameter is told so, rather than that its (absent) scope has no resource.
+		// Every requested scope is checked below to be granted by a selected resource,
+		// so a non-empty request always names one
+		if (scopes.isEmpty())
+			throw new AuthorizationError("invalid_scope", "No scope was requested");
+
 		// no resource selected by either parameter is no different from a resource
 		// registering no scope: nothing here would ever resolve to an audience, so no
 		// grant is authorized rather than issuing a code doomed to fail at redemption
 		if (resources.isEmpty())
 			throw new AuthorizationError("invalid_scope", "No resource is registered for the requested scope");
-
-		// a resource named with no scope selects an entry but asks it for nothing: the
-		// token endpoint derives the audience from the granted scope, so the code would
-		// spend itself on invalid_target. Every requested scope is checked below to be
-		// granted by a selected resource, so a non-empty request always names one
-		if (scopes.isEmpty())
-			throw new AuthorizationError("invalid_scope", "No scope was requested");
 
 		final var granted = grantedResources(endpoint, issuerUri, resources);
 		for (final var requested : scopes)

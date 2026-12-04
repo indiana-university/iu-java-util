@@ -61,6 +61,9 @@ public class IuWebUtilsTest {
 		assertTrue(IuWebUtils.isValidResourceUri(new URI("foo://bar/baz/foo")));
 		assertFalse(IuWebUtils.isValidResourceUri(new URI("foo://bar/baz/foo?baz")));
 		assertFalse(IuWebUtils.isValidResourceUri(new URI("foo://bar/baz;/foo")));
+		assertFalse(IuWebUtils.isValidResourceUri(new URI("foo://bar/baz%3B/foo")));
+		assertFalse(IuWebUtils.isValidResourceUri(new URI("foo://bar/baz%3b/foo")));
+		assertFalse(IuWebUtils.isValidResourceUri(new URI("https://h/api/..%3B/admin")));
 		assertFalse(IuWebUtils.isValidResourceUri(new URI("foo://bar/baz%2ffoo")));
 		assertFalse(IuWebUtils.isValidResourceUri(new URI("foo://bar/baz%2Ffoo")));
 		assertFalse(IuWebUtils.isValidResourceUri(new URI("foo://bar/baz%5cfoo")));
@@ -110,6 +113,10 @@ public class IuWebUtilsTest {
 		assertFalse(IuWebUtils.isRootOf(root, new URI("https://h/api/%5C..%5C..%5Cadmin")));
 		assertFalse(IuWebUtils.isRootOf(new URI("https://h/api/"), new URI("https://h/api/..%5cadmin")));
 		assertFalse(IuWebUtils.isRootOf(root, new URI("https://h/api;x=y/admin")));
+		// an escaped semicolon becomes a path parameter behind a decoding front end
+		assertFalse(IuWebUtils.isRootOf(root, new URI("https://h/api/..%3B/admin")));
+		assertFalse(IuWebUtils.isRootOf(root, new URI("https://h/api/..%3b/admin")));
+		assertFalse(IuWebUtils.isRootOf(root, new URI("https://h/api/a%3Bb")));
 		assertFalse(IuWebUtils.isRootOf(root, new URI("https://h/api/..;/admin")));
 		assertFalse(IuWebUtils.isRootOf(root, new URI("https://h/api/../admin")));
 		// root with an empty path still rejects a suspicious resource

@@ -276,6 +276,24 @@ public class OidcPrincipalTest {
 	}
 
 	@Test
+	void testHasRoleNullEntries() {
+		final var sub = IdGenerator.generateId();
+		final var idToken = WebToken.builder().sub(sub).claim("roles", new String[] { null, "a" }, String[].class)
+				.build();
+		final var config = config();
+		when(config.getClient().getRoles()).thenReturn(Set.of("a"));
+		final var principal = principal(idToken, config, null, mock(WebToken.class));
+
+		// a null requested role is denied; a null claimed role matches nothing
+		IuTestLogger.expect(OidcPrincipal.class.getName(), Level.INFO, "role-deny:null; " + sub);
+		IuTestLogger.expect(OidcPrincipal.class.getName(), Level.INFO, "role-allow:a; " + sub);
+		assertTrue(principal.hasRole(Arrays.asList(null, "a")));
+
+		IuTestLogger.expect(OidcPrincipal.class.getName(), Level.INFO, "role-deny:null; " + sub);
+		assertFalse(principal.hasRole(Arrays.asList((String) null)));
+	}
+
+	@Test
 	void testHasScopeRejectsUserinfoClaim() {
 		final var sub = IdGenerator.generateId();
 		final var scope = IdGenerator.generateId();

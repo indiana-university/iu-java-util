@@ -443,7 +443,7 @@ public final class IuWebUtils {
 	 * 
 	 * <p>
 	 * A URI is considered potentially suspicious if it contains a semicolon
-	 * {@code ;}, escaped slash {@code %2F} (or {@code %2f}), escaped backslash
+	 * {@code ;}, raw or escaped as {@code %3B} (or {@code %3b}), escaped slash {@code %2F} (or {@code %2f}), escaped backslash
 	 * {@code %5C} (or {@code %5c}), or an encoded {@code .} or {@code ..} path
 	 * segment.
 	 * </p>
@@ -458,8 +458,10 @@ public final class IuWebUtils {
 				|| resourceUri.getRawQuery() != null)
 			return false;
 
+		// a decoded path holds ';' whether it was raw or escaped: a front end that
+		// decodes %3B before forwarding hands the server a path parameter
 		final var resourcePath = resourceUri.getRawPath();
-		if (resourcePath.indexOf(';') != -1 //
+		if (resourceUri.getPath().indexOf(';') != -1 //
 				|| resourcePath.contains("%2f") //
 				|| resourcePath.contains("%2F") //
 				|| resourcePath.contains("%5c") //
@@ -530,9 +532,10 @@ public final class IuWebUtils {
 	 * </p>
 	 * 
 	 * <p>
-	 * A resource URI whose path contains a semicolon {@code ;} (path parameter) or
-	 * an encoded {@code .} or {@code ..} segment is never encompassed, since a
-	 * server may resolve either outside the root once it decodes the path.
+	 * A resource URI whose path contains a semicolon {@code ;} (path parameter),
+	 * raw or escaped as {@code %3B} (or {@code %3b}), or an encoded {@code .} or
+	 * {@code ..} segment is never encompassed, since a server, or a front end that
+	 * decodes the path before forwarding it, may resolve either outside the root.
 	 * </p>
 	 *
 	 * <p>
@@ -564,7 +567,7 @@ public final class IuWebUtils {
 		if (!IuObject.equals(authority, resourceUri.getAuthority()))
 			return false;
 
-		if (resourceUri.getRawPath().indexOf(';') != -1 //
+		if (resourceUri.getPath().indexOf(';') != -1 //
 				|| hasEncodedDotSegment(resourceUri))
 			return false;
 

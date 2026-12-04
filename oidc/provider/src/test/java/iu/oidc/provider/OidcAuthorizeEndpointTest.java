@@ -599,6 +599,19 @@ public class OidcAuthorizeEndpointTest {
 	}
 
 	@Test
+	void testARequestWithNeitherScopeNorResourceIsToldNoScopeWasRequested() throws Exception {
+		// with no resource named, resource selection goes by scope and finds nothing,
+		// but the missing scope is what the client has to fix
+		register(List.of(resource(EXTERNAL, Set.of("openid"))));
+		final var request = request();
+		when(request.getScope()).thenReturn(null);
+
+		assertEquals("error=invalid_scope&error_description=No+scope+was+requested" + ISS,
+				redirectQuery(authorize(request, authenticated(Instant.now().plusSeconds(60L)))));
+		verify(sessionHandler, never()).create();
+	}
+
+	@Test
 	void testAClientBothPublicAndConfidentialIsRefused() {
 		// a keyless record beside a keyed one would accept no credential from a client
 		// registered to present one, so no code is issued that only it could redeem
