@@ -129,7 +129,12 @@ import jakarta.persistence.EntityNotFoundException;
  * throws {@link IllegalArgumentException}. A new row is bound to the parent
  * when created, before input is applied, and a stored row is bound again on
  * {@code load}, {@code save}, {@code merge} and {@code delete}, so a stored
- * child of a different parent is rejected.
+ * child of a different parent is rejected. A search through
+ * {@link #search(Map, Search)} or {@link #searchWhere} filters rows by
+ * {@link #tryBinding} alone, so it rejects a parent before reading anything
+ * unless the entity implements {@link ChildEntity} or the DAO overrides
+ * {@link #tryBinding}; overriding only {@link #bind} does not admit a parent to
+ * a search.
  * {@link #withParent(Object, Runnable)} and the overloads that take a parent
  * object inject one without a hook.
  * </p>
@@ -165,6 +170,27 @@ import jakarta.persistence.EntityNotFoundException;
 public abstract class IuEntityDao<K, I, E> {
 
 	private static final ThreadLocal<Object> PARENT = new ThreadLocal<>();
+
+	/**
+	 * Whether a DAO class, or one of its superclasses strictly below
+	 * {@link IuEntityDao}, declares {@link #tryBinding}. The erased signature
+	 * {@code tryBinding(Object, Object)} matches an override declared with it, and
+	 * the bridge method javac generates for an override that names the entity type.
+	 */
+	private static final ClassValue<Boolean> DECLARES_TRY_BINDING = new ClassValue<>() {
+		@Override
+		protected Boolean computeValue(Class<?> type) {
+			if (type == IuEntityDao.class)
+				return false;
+
+			try {
+				type.getDeclaredMethod("tryBinding", Object.class, Object.class);
+				return true;
+			} catch (NoSuchMethodException e) {
+				return get(type.getSuperclass());
+			}
+		}
+	};
 
 	/**
 	 * Passes the post-processing a search applies to the rows it reads.
@@ -330,9 +356,15 @@ public abstract class IuEntityDao<K, I, E> {
 	 * <p>
 	 * Because the value is thread-wide, it is also seen by a DAO that has nothing
 	 * to do with the parent. Binding is strict, so a lookup on such a DAO from
-	 * inside a hook fails fast: a load, save, merge or delete throws
-	 * {@link IllegalArgumentException} ("unexpected parent"), and a search filters
-	 * out every row. This is deliberate; a hook that needs an unrelated row clears
+	 * inside a hook fails fast with {@link IllegalArgumentException} ("unexpected
+	 * parent"): a load, save, merge or delete throws once it has read the row, and
+	 * {@link #search(Map, Search)} and {@link #searchWhere} throw before reading
+	 * anything, even when no row matches, unless the entity implements
+	 * {@link ChildEntity} or the DAO overrides {@link #tryBinding}. The deferred
+	 * {@link #search(Map)} captures the parent when called and throws when first
+	 * iterated, as do {@link #search()}, {@link #delete()} and the child
+	 * collection verbs when {@link #search(Search)} is overridden to delegate to
+	 * one of those. This is deliberate; a hook that needs an unrelated row clears
 	 * the parent for that call:
 	 * </p>
 	 *
@@ -359,6 +391,9 @@ public abstract class IuEntityDao<K, I, E> {
 	 * implements {@link ChildEntity}; else returns true only when parent is null. A
 	 * DAO whose entity does not implement {@link ChildEntity} may override only
 	 * this method to accept a parent; {@link #bind} need not be overridden.
+	 * Unless the entity implements {@link ChildEntity} or the DAO overrides this
+	 * method, a search with a non-null parent is rejected before any row is read,
+	 * rather than filtering out every row.
 	 * </p>
 	 * 
 	 * <p>
@@ -397,7 +432,10 @@ public abstract class IuEntityDao<K, I, E> {
 	 * </ol>
 	 * <p>
 	 * Otherwise a save or merge from a parent DAO's {@link #afterSave} or
-	 * {@link #afterMerge} fails with {@link IllegalArgumentException}.
+	 * {@link #afterMerge} fails with {@link IllegalArgumentException}. A search
+	 * filters by {@link #tryBinding} rather than this method, so the third option
+	 * alone does not admit a parent to {@link #search(Map, Search)} or
+	 * {@link #searchWhere}, which reject it.
 	 * </p>
 	 *
 	 * <p>
@@ -706,9 +744,22 @@ public abstract class IuEntityDao<K, I, E> {
 	 * @param args   placeholder values, in order
 	 * @param search parent, filter and range to apply to the rows read
 	 * @return results, in {@link #order()}
+	 * @throws IllegalArgumentException if {@link Search#parent()} is non-null and
+	 *                                  this DAO cannot bind a parent; see
+	 *                                  {@link #parent()}
 	 */
 	protected List<E> searchWhere(Iterable<String> where, Iterable<?> args, Search<E> search) {
+		requireBindable(search);
 		return selectAndPopulate(dao().getBeanQuery(entityClass, where, args).getResults(), search);
+	}
+
+	// search(Map, Search) and searchWhere() helper: a search on a DAO that cannot
+	// bind a parent rejects one, as bind() does, rather than filtering every row
+	private void requireBindable(Search<E> search) {
+		IuObject.require(search.parent,
+				parent -> ChildEntity.class.isAssignableFrom(entityClass) || DECLARES_TRY_BINDING.get(getClass()),
+				() -> "unexpected parent " + search.parent + " for search of " + entityClass.getName()
+						+ "; wrap an unrelated lookup in withParent(null, ...)");
 	}
 
 	// search() helper
@@ -771,8 +822,12 @@ public abstract class IuEntityDao<K, I, E> {
 	 *               value matches any of its elements
 	 * @param search parent, filter and range to apply to the rows read
 	 * @return results, in {@link #order()}
+	 * @throws IllegalArgumentException if {@link Search#parent()} is non-null and
+	 *                                  this DAO cannot bind a parent; see
+	 *                                  {@link #parent()}
 	 */
 	public List<E> search(Map<String, ?> params, Search<E> search) {
+		requireBindable(search);
 		return selectAndPopulate(dao().searchBeans(entityClass, params), search);
 	}
 
@@ -795,7 +850,10 @@ public abstract class IuEntityDao<K, I, E> {
 	 * {@link #search(Search)}; by default no rows are returned. The
 	 * result drives which stored child rows {@link #save(Iterable)} deletes and
 	 * {@link #merge(Iterable)} may merge onto, so it must select only rows that
-	 * belong to {@link #parent()}.
+	 * belong to {@link #parent()}. An override that delegates to
+	 * {@link #search(Map, Search)} or {@link #searchWhere} makes iterating the
+	 * result throw {@link IllegalArgumentException} when the captured parent is
+	 * non-null and this DAO cannot bind a parent.
 	 * </p>
 	 *
 	 * @return results, in {@link #order()}; by default, empty
@@ -817,6 +875,12 @@ public abstract class IuEntityDao<K, I, E> {
 	 * MAY be invoked from within a parent DAO's {@link #afterLoad},
 	 * {@link #afterSave}, {@link #afterMerge}, or {@link #afterDelete} method to
 	 * look up child rows.
+	 * </p>
+	 *
+	 * <p>
+	 * Iterating the result throws {@link IllegalArgumentException}, as
+	 * {@link #search(Map, Search)} does, when the captured parent is non-null and
+	 * this DAO cannot bind a parent; see {@link #parent()}.
 	 * </p>
 	 *
 	 * @param params search params, by entity property name; an {@link Iterable}
@@ -984,6 +1048,11 @@ public abstract class IuEntityDao<K, I, E> {
 	 * </p>
 	 *
 	 * @param children child collection; null to leave stored child rows unchanged
+	 * @throws IllegalArgumentException if a child cannot be {@link #bind bound} to
+	 *                                  the active parent, or {@link #search(Search)}
+	 *                                  delegates to {@link #search(Map, Search)} or
+	 *                                  {@link #searchWhere}, a parent is active,
+	 *                                  and this DAO cannot bind a parent
 	 */
 	public void save(Iterable<? extends I> children) {
 		if (children != null) {
@@ -1169,9 +1238,12 @@ public abstract class IuEntityDao<K, I, E> {
 	 * </p>
 	 *
 	 * @param children child collection; null to leave stored child rows unchanged
-	 * @throws IllegalArgumentException if two children carry the same key, or a
-	 *                                  child carries a key that is not among the
-	 *                                  stored child rows
+	 * @throws IllegalArgumentException if two children carry the same key, a child
+	 *                                  carries a key that is not among the stored
+	 *                                  child rows, or {@link #search(Search)}
+	 *                                  delegates to {@link #search(Map, Search)} or
+	 *                                  {@link #searchWhere}, a parent is active,
+	 *                                  and this DAO cannot bind a parent
 	 */
 	public void merge(Iterable<? extends I> children) {
 		if (children != null) {
@@ -1288,6 +1360,11 @@ public abstract class IuEntityDao<K, I, E> {
 	 * </p>
 	 *
 	 * @param parent parent object
+	 * @throws IllegalArgumentException if {@link #search(Search)} delegates to
+	 *                                  {@link #search(Map, Search)} or
+	 *                                  {@link #searchWhere}, {@code parent} is
+	 *                                  non-null, and this DAO cannot bind a parent;
+	 *                                  see {@link #parent()}
 	 */
 	public void deleteChildren(Object parent) {
 		search(new Search<E>(parent, null, 0, null)).forEach(ref -> delete(parent, entityKey(ref)));
@@ -1301,6 +1378,12 @@ public abstract class IuEntityDao<K, I, E> {
 	 * Subclasses that override {@link #search(Search)} may also
 	 * override this method for more efficient bulk delete behavior.
 	 * </p>
+	 *
+	 * @throws IllegalArgumentException if {@link #search(Search)} delegates to
+	 *                                  {@link #search(Map, Search)} or
+	 *                                  {@link #searchWhere}, a parent is active,
+	 *                                  and this DAO cannot bind a parent; see
+	 *                                  {@link #parent()}
 	 */
 	public void delete() {
 		deleteChildren(parent());
