@@ -66,8 +66,10 @@ import edu.iu.oidc.config.IuOidcProviderConfiguration;
  * provider doesn't publish, or failing the registered claims &mdash; raises
  * {@link SecurityException}, which is the caller's cue to answer
  * {@code invalid_token}. Configuration that isn't there to verify against
- * raises {@link NullPointerException} instead, so a provider missing its own
- * issuer or keys reads as a server fault rather than as a refused credential.
+ * raises {@link NullPointerException} instead, and a key set breaking the
+ * {@link OidcIssuer naming rules} raises {@link IllegalStateException}, so a
+ * provider missing its own issuer or keys, or misconfiguring them, reads as a
+ * server fault rather than as a refused credential.
  * </p>
  */
 public class OidcTokenAuthorization {
@@ -81,10 +83,12 @@ public class OidcTokenAuthorization {
 	 * @param audience    resource the token must be addressed to, which for one of
 	 *                    this provider's own endpoints is its issuer identifier
 	 * @return verified authorization
-	 * @throws SecurityException    if the token can't be verified, or its
-	 *                              registered claims don't hold
-	 * @throws NullPointerException if the provider declares no metadata, issuer,
-	 *                              keys, or access token time to live
+	 * @throws SecurityException     if the token can't be verified, or its
+	 *                               registered claims don't hold
+	 * @throws NullPointerException  if the provider declares no metadata, issuer,
+	 *                               keys, or access token time to live
+	 * @throws IllegalStateException if a configured key has no {@code kid} or
+	 *                               shares another's
 	 */
 	public static OidcTokenAuthorization verify(String accessToken, IuOidcProviderConfiguration provider, URI audience) {
 		final var issuer = Objects.requireNonNull(
@@ -112,36 +116,44 @@ public class OidcTokenAuthorization {
 	 * publishes.
 	 *
 	 * <p>
-	 * Selected by the {@code kid} the token names, so a token signed by anything
-	 * this provider doesn't publish is refused before its signature is examined.
-	 * The header is read unverified, which is safe because it only chooses a
-	 * candidate key: naming a key doesn't make a signature verify against it.
+	 * Selected by the {@code kid} the token names, through
+	 * {@link OidcIssuer#findVerificationKey the same lookup} every other provider
+	 * signature is checked with: the named key must be a signing key for the
+	 * algorithm the token's header declares, so a token signed by anything this
+	 * provider doesn't publish is refused before its signature is examined, and so
+	 * is one naming an encryption key or declaring an algorithm its named key
+	 * doesn't sign with. The header is read unverified, which is safe because it
+	 * only chooses a candidate key: naming a key doesn't make a signature verify
+	 * against it.
 	 * </p>
 	 *
 	 * @param accessToken access token, as presented
 	 * @param provider    provider configuration
 	 * @return signing key
-	 * @throws SecurityException if the token names no key, or names one this
-	 *                           provider doesn't publish
+	 * @throws SecurityException     if the token names no key, or names one this
+	 *                               provider doesn't publish as a key signing with
+	 *                               the algorithm the token declares
+	 * @throws IllegalStateException if a configured key has no {@code kid} or
+	 *                               shares another's
 	 */
 	private static WebKey issuerKey(String accessToken, IuOidcProviderConfiguration provider) {
-		final String keyId;
+		final WebCryptoHeader header;
 		try {
-			keyId = WebCryptoHeader.getProtectedHeader(accessToken).getKeyId();
+			header = WebCryptoHeader.getProtectedHeader(accessToken);
 		} catch (RuntimeException e) {
 			throw new SecurityException("Unreadable access token", e);
 		}
 
+		final var keyId = header.getKeyId();
 		if (keyId == null)
 			throw new SecurityException("Access token names no signing key");
 
 		final var jwks = Objects.requireNonNull(provider.getJwks(), "Missing issuer keys");
-		for (final var jwk : jwks)
-			if (jwk != null //
-					&& keyId.equals(jwk.getKeyId()))
-				return jwk;
+		final var jwk = OidcIssuer.findVerificationKey(jwks, keyId, header.getAlgorithm());
+		if (jwk == null)
+			throw new SecurityException("Access token signing key is not published by this issuer");
 
-		throw new SecurityException("Access token signing key is not published by this issuer");
+		return jwk;
 	}
 
 	private final WebToken token;

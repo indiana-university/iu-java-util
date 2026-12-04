@@ -36,6 +36,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -54,13 +55,14 @@ import org.junit.jupiter.api.Test;
 import edu.iu.IdGenerator;
 import edu.iu.test.IuTestLogger;
 import edu.iu.type.IuComponent;
-import edu.iu.type.IuMethod;
 import edu.iu.type.IuResourceKey;
 import edu.iu.type.IuType;
 import edu.iu.type.testresources.AnInterface;
 import edu.iu.type.testresources.AnInterfaceImpl;
 import edu.iu.type.testresources.AnInterfaceSerializableImpl;
 import edu.iu.type.testresources.ApplicationResource;
+import edu.iu.type.testresources.InterceptorSupport;
+import edu.iu.type.testresources.LifecycleSupport;
 import edu.iu.type.testresources.CreateProxyInterface;
 import edu.iu.type.testresources.CreateProxyInvocationHandler;
 import edu.iu.type.testresources.MultiResource;
@@ -275,16 +277,35 @@ public class ComponentResourceTest extends IuTypeTestCase {
 		final var i = new Object();
 		final var name = IdGenerator.generateId();
 		final var type = mock(TypeTemplate.class);
-		final var m = mock(IuMethod.class);
-		when(type.annotatedMethods(PostConstruct.class)).thenReturn(List.of(m));
+		final var m = mock(MethodFacade.class);
+		when(type.lifecycleMethods(PostConstruct.class)).thenReturn(List.of(m));
 		when(type.erasedClass()).thenReturn(Object.class);
 		final var res = new ComponentResource<>(false, true, 0, name, type, () -> i);
 		IuTestLogger.expect(ComponentResource.class.getName(), Level.CONFIG, "post construct exec " + m + " " + i);
-		try (final var mockIuType = mockStatic(IuType.class)) {
-			mockIuType.when(() -> IuType.of(Object.class)).thenReturn(type);
+		try (final var mockTypeFactory = mockStatic(TypeFactory.class)) {
+			mockTypeFactory.when(() -> TypeFactory.resolveRawClass(Object.class)).thenReturn(type);
 			res.postConstruct();
 		}
-		verify(m).exec(i);
+		verify(m).invoke(i);
+	}
+
+	@Test
+	public void testLifecycleSuperclassFirst() throws Exception {
+		LifecycleSupport.LOG.clear();
+		final var i = new LifecycleSupport.Middle();
+		final var res = new ComponentResource<>(false, true, 0, IdGenerator.generateId(),
+				TypeFactory.resolveRawClass(LifecycleSupport.Middle.class), () -> i);
+		IuTestLogger.allow(ComponentResource.class.getName(), Level.CONFIG);
+
+		res.postConstruct();
+		assertEquals(List.of("top init", "middle init"), LifecycleSupport.LOG);
+
+		// Top.overridden() is overridden by Middle without @PreDestroy, so neither runs;
+		// the interface default @PreDestroy is not a lifecycle callback
+		LifecycleSupport.LOG.clear();
+		res.preDestroy();
+		assertEquals(List.of("top destroy", "middle destroy"), LifecycleSupport.LOG);
+		LifecycleSupport.LOG.clear();
 	}
 
 	@Test
@@ -304,16 +325,65 @@ public class ComponentResourceTest extends IuTypeTestCase {
 		final var i = new Object();
 		final var name = IdGenerator.generateId();
 		final var type = mock(TypeTemplate.class);
-		final var m = mock(IuMethod.class);
-		when(type.annotatedMethods(PreDestroy.class)).thenReturn(List.of(m));
+		final var m = mock(MethodFacade.class);
+		when(type.lifecycleMethods(PreDestroy.class)).thenReturn(List.of(m));
 		when(type.erasedClass()).thenReturn(Object.class);
 		final var res = new ComponentResource<>(false, true, 0, name, type, () -> i);
 		IuTestLogger.expect(ComponentResource.class.getName(), Level.CONFIG, "pre destroy exec " + m + " " + i);
-		try (final var mockIuType = mockStatic(IuType.class)) {
-			mockIuType.when(() -> IuType.of(Object.class)).thenReturn(type);
+		try (final var mockTypeFactory = mockStatic(TypeFactory.class)) {
+			mockTypeFactory.when(() -> TypeFactory.resolveRawClass(Object.class)).thenReturn(type);
 			res.preDestroy();
 		}
-		verify(m).exec(i);
+		verify(m).invoke(i);
+	}
+
+	@Test
+	public void testPreDestroyReleasesInterceptors() throws Exception {
+		InterceptorSupport.LOG.clear();
+		final var i = new InterceptorSupport.UsesInitialized();
+		final var res = new ComponentResource<>(false, true, 0, IdGenerator.generateId(),
+				TypeFactory.resolveRawClass(InterceptorSupport.UsesInitialized.class), () -> i);
+		try {
+			assertEquals("value", IuType.of(InterceptorSupport.UsesInitialized.class).method("value").exec(i));
+			assertFalse(InterceptorInstances.of(i).isEmpty());
+
+			InterceptorSupport.LOG.clear();
+			res.preDestroy();
+			assertEquals(List.of("interceptor destroyed"), InterceptorSupport.LOG);
+			assertTrue(InterceptorInstances.of(i).isEmpty());
+			assertNull(InterceptorInstances.release(i));
+		} finally {
+			InterceptorSupport.LOG.clear();
+		}
+	}
+
+	@Test
+	public void testPreDestroyInterceptorFails() throws Exception {
+		final var i = new InterceptorSupport.DestroyFails();
+		final var res = new ComponentResource<>(false, true, 0, IdGenerator.generateId(),
+				TypeFactory.resolveRawClass(InterceptorSupport.DestroyFails.class), () -> i);
+		assertEquals("value", IuType.of(InterceptorSupport.DestroyFails.class).method("value").exec(i));
+
+		final var e = assertThrows(IllegalStateException.class, res::preDestroy);
+		assertEquals("failed on destroy", e.getMessage());
+		assertTrue(InterceptorInstances.of(i).isEmpty());
+		assertNull(InterceptorInstances.release(i));
+	}
+
+	@Test
+	public void testPreDestroyTargetAndInterceptorFail() throws Exception {
+		final var i = new InterceptorSupport.DestroyFailsBoth();
+		final var res = new ComponentResource<>(false, true, 0, IdGenerator.generateId(),
+				TypeFactory.resolveRawClass(InterceptorSupport.DestroyFailsBoth.class), () -> i);
+		assertEquals("value", IuType.of(InterceptorSupport.DestroyFailsBoth.class).method("value").exec(i));
+
+		IuTestLogger.allow(ComponentResource.class.getName(), Level.CONFIG);
+		final var e = assertThrows(IllegalStateException.class, res::preDestroy);
+		assertEquals("target failed on destroy", e.getMessage());
+		assertEquals(1, e.getSuppressed().length);
+		assertEquals("failed on destroy", e.getSuppressed()[0].getMessage());
+		assertTrue(InterceptorInstances.of(i).isEmpty());
+		assertNull(InterceptorInstances.release(i));
 	}
 
 	@Test

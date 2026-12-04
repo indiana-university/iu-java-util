@@ -245,6 +245,25 @@ public class SessionHandlerTest {
 		final var setCookie = handler.store(session);
 
 		assertTrue(setCookie.endsWith("; Path=/; Secure; HttpOnly; SameSite=None"), setCookie);
+		assertEquals(setCookie.indexOf("; Secure"), setCookie.lastIndexOf("; Secure"), setCookie);
+	}
+
+	@Test
+	void testStoreSameSiteNoneAlwaysSecure() {
+		final var resourceUri = URI.create("http://localhost/" + IdGenerator.generateId());
+		final var config = configuration();
+		when(config.getEnc()).thenReturn(Encryption.A256GCM);
+		final var store = mock(IuDataStore.class);
+		final var handler = new SessionHandler(resourceUri, () -> config, store);
+		final var session = mock(Session.class);
+		when(session.tokenize(any(), eq(config))).thenReturn(IdGenerator.generateId());
+		when(session.getSameSite()).thenReturn("None");
+
+		final var setCookie = handler.store(session);
+
+		assertTrue(setCookie.endsWith("; Path=" + resourceUri.getPath() + "; Secure; HttpOnly; SameSite=None"),
+				setCookie);
+		assertEquals(setCookie.indexOf("; Secure"), setCookie.lastIndexOf("; Secure"), setCookie);
 	}
 
 	@Test

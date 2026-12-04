@@ -45,6 +45,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -585,6 +586,50 @@ public class OidcAuthorizeEndpointTest {
 	}
 
 	@Test
+	void testAResourceNamedWithNoScopeIsRefused() throws Exception {
+		// the resource selects an entry, but nothing asks it for a scope, so the token
+		// endpoint would derive no audience and spend the code on invalid_target
+		register(List.of(resource(EXTERNAL, Set.of("openid"))));
+		final var request = request();
+		when(request.getScope()).thenReturn(null);
+		when(request.getResource()).thenReturn(List.of(EXTERNAL.toString()));
+
+		assertEquals("error=invalid_scope&error_description=No+scope+was+requested" + ISS,
+				redirectQuery(authorize(request, authenticated(Instant.now().plusSeconds(60L)))));
+		verify(sessionHandler, never()).create();
+	}
+
+	@Test
+	void testARequestWithNeitherScopeNorResourceIsToldNoScopeWasRequested() throws Exception {
+		// with no resource named, resource selection goes by scope and finds nothing,
+		// but the missing scope is what the client has to fix
+		register(List.of(resource(EXTERNAL, Set.of("openid"))));
+		final var request = request();
+		when(request.getScope()).thenReturn(null);
+
+		assertEquals("error=invalid_scope&error_description=No+scope+was+requested" + ISS,
+				redirectQuery(authorize(request, authenticated(Instant.now().plusSeconds(60L)))));
+		verify(sessionHandler, never()).create();
+	}
+
+	@Test
+	void testAClientBothPublicAndConfidentialIsRefused() {
+		// a keyless record beside a keyed one would accept no credential from a client
+		// registered to present one, so no code is issued that only it could redeem
+		final var keyed = mock(IuOidcClientAuthorization.class);
+		when(keyed.getJwk()).thenReturn(mock(WebKey.class));
+		final var keyless = mock(IuOidcClientAuthorization.class);
+		doReturn(null).when(keyless).getJwk();
+		final var registered = register();
+		doReturn(Arrays.asList(null, keyed, keyless)).when(registered).getAuthorizations();
+
+		final var request = request();
+		final var principal = authenticated(Instant.now().plusSeconds(60L));
+		assertEquals("invalid_client; Client registration mixes public and confidential authorization",
+				assertThrows(IuBadRequestException.class, () -> authorize(request, principal)).getMessage());
+	}
+
+	@Test
 	void testAPublicClientIsRefusedWithoutPkce() throws Exception {
 		// the token endpoint refuses such a code regardless; saying so here is what
 		// lets the client send a challenge instead of finding out on a code it can no
@@ -664,6 +709,30 @@ public class OidcAuthorizeEndpointTest {
 		final var request = request();
 
 		assertInstanceOf(AuthenticationRequired.class, authorize(request, authenticated(null)));
+	}
+
+	@Test
+	void testAnAuthenticationNamingNoInstantSendsTheEndUserBack() throws Exception {
+		// with no instant to age it from, neither auth_time nor a refresh token's
+		// lifetime could be bounded, so it is refused before any code is issued
+		register();
+		final var request = request();
+		final var principal = authenticated(Instant.now().plusSeconds(60L));
+		when(principal.getAuthnInstant()).thenReturn(null);
+
+		assertInstanceOf(AuthenticationRequired.class, authorize(request, principal));
+	}
+
+	@Test
+	void testAResumptionWithNoAuthnInstantIsRefused() {
+		grant.setClientId(CLIENT_ID);
+		when(sessionHandler.activate(org.mockito.ArgumentMatchers.any())).thenReturn(session);
+
+		final var request = resumption();
+		final var principal = authenticated(Instant.now().plusSeconds(60L));
+		when(principal.getAuthnInstant()).thenReturn(null);
+		assertEquals("login_required; Authentication has expired",
+				assertThrows(IuBadRequestException.class, () -> authorize(request, principal)).getMessage());
 	}
 
 	@Test
@@ -816,8 +885,9 @@ public class OidcAuthorizeEndpointTest {
 			return null;
 		}).when(dataStore).put(any(), any(), any());
 
+		// twice: the grant's family record, then the grant itself
 		authorize(request(), authenticated(Instant.now().plusSeconds(60L)));
-		verify(dataStore).put(any(), any(), any());
+		verify(dataStore, times(2)).put(any(), any(), any());
 	}
 
 	@Test
@@ -910,8 +980,9 @@ public class OidcAuthorizeEndpointTest {
 		final var code = issuedCode(authorize(request(), authenticated(Instant.now().plusSeconds(60L))));
 
 		// the reference the client carries is the key the entry is encrypted to, and
-		// the entry lives exactly as long as the code remains redeemable
-		verify(dataStore).put(any(), any(), org.mockito.ArgumentMatchers.eq(Duration.ofMinutes(1L)));
+		// the entry lives exactly as long as the code remains redeemable -- and so
+		// does the record of the family the code begins
+		verify(dataStore, times(2)).put(any(), any(), org.mockito.ArgumentMatchers.eq(Duration.ofMinutes(1L)));
 		assertNotNull(code);
 	}
 

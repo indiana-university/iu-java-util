@@ -55,6 +55,7 @@ import java.util.function.Predicate;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import edu.iu.IuIterable;
 import jakarta.persistence.EntityNotFoundException;
@@ -115,7 +116,9 @@ public class IuEntityDaoRelationsTest {
 
 	@BeforeEach
 	void setup() {
-		dao = mock(IuDao.class);
+		// default methods run as written, so a stub on loadBean(Class, Map) also
+		// answers the observed loadBean(Class, Map, boolean) a write reads through
+		dao = mock(IuDao.class, Mockito.CALLS_REAL_METHODS);
 		for (final var type : List.of(Seq.class, Entity.class, Owned.class, Object.class))
 			when(dao.getPrimaryKeyProperties(type)).thenReturn(IuIterable.iter("id"));
 
@@ -481,8 +484,8 @@ public class IuEntityDaoRelationsTest {
 		verify(a).setSeq(0);
 		verify(b, never()).merge(any());
 		verify(b).setSeq(1);
-		verify(dao).saveBean(a);
-		verify(dao).saveBean(b);
+		verify(dao).updateBean(a);
+		verify(dao).updateBean(b);
 
 		// unnamed sequenced rows are resequenced with no input; new rows follow
 		verify(created).save(fresh);
@@ -547,7 +550,7 @@ public class IuEntityDaoRelationsTest {
 		// a plain merge inside a collection save takes no position
 		verify(m1, never()).setSeq(any());
 		verify(dao).saveBean(c2);
-		verify(dao).saveBean(m1);
+		verify(dao).updateBean(m1);
 	}
 
 	@Test
@@ -561,8 +564,8 @@ public class IuEntityDaoRelationsTest {
 		edao.merge(List.of("a"));
 
 		verify(a).merge("a");
-		verify(dao).saveBean(a);
-		verify(dao, never()).saveBean(b);
+		verify(dao).updateBean(a);
+		verify(dao, never()).updateBean(b);
 	}
 
 	@Test
@@ -576,7 +579,7 @@ public class IuEntityDaoRelationsTest {
 		edao.save(List.<Object>of("c1"));
 
 		verify(m1).merge("m1");
-		verify(dao).saveBean(m1);
+		verify(dao).updateBean(m1);
 	}
 
 	@Test
@@ -762,9 +765,9 @@ public class IuEntityDaoRelationsTest {
 		final var a = stored(Seq.class, "a");
 		final var edao = new OwnedDao();
 		assertThrows(IllegalArgumentException.class, () -> edao.merge("other", "a", (Object) "a"));
-		verify(dao, never()).saveBean(any());
+		verify(dao, never()).updateBean(any());
 		assertEquals("a", edao.merge("owner", "a", (Object) "a"));
-		verify(dao).saveBean(a);
+		verify(dao).updateBean(a);
 	}
 
 	@Test
@@ -830,7 +833,7 @@ public class IuEntityDaoRelationsTest {
 		final var edao = new OwnedChildDao();
 
 		assertEquals("a", edao.merge("p", "a", (Object) "a"));
-		verify(dao).saveBean(a);
+		verify(dao).updateBean(a);
 		verify(a).bind("p");
 
 		doThrow(IllegalArgumentException.class).when(a).bind("q");
@@ -860,7 +863,7 @@ public class IuEntityDaoRelationsTest {
 		final var stored = new Object();
 		doReturn(stored).when(dao).loadBean(Object.class, Map.of("id", "m"));
 		assertEquals("m", edao.merge("m"));
-		verify(dao).saveBean(stored);
+		verify(dao).updateBean(stored);
 	}
 
 	@Test
@@ -872,7 +875,7 @@ public class IuEntityDaoRelationsTest {
 		order.verify(edao).beforeInput(any(), eq(a));
 		order.verify(a).merge("a");
 		order.verify(edao).afterInput(any(), eq(a));
-		order.verify(dao).saveBean(a);
+		order.verify(dao).updateBean(a);
 		order.verify(edao).afterMerge(any(), eq(a));
 	}
 
@@ -901,7 +904,7 @@ public class IuEntityDaoRelationsTest {
 		order.verify(a).merge("a");
 		order.verify(a).setSeq(0);
 		order.verify(edao).afterInput(any(), eq(a));
-		order.verify(dao).saveBean(a);
+		order.verify(dao).updateBean(a);
 		order.verify(edao).afterMerge(any(), eq(a));
 	}
 

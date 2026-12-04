@@ -35,9 +35,12 @@ import java.lang.reflect.AnnotatedElement;
 import java.lang.reflect.Executable;
 import java.lang.reflect.Field;
 import java.lang.reflect.GenericArrayType;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Parameter;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
+import java.util.Arrays;
 
 import edu.iu.UnsafeRunnable;
 import edu.iu.UnsafeSupplier;
@@ -181,6 +184,126 @@ final class TypeUtils {
 
 		throw new IllegalArgumentException(
 				printType(referentType) + " not present in type hierarchy for " + referrerType + "; " + hierarchy);
+	}
+
+	/**
+	 * Determines if a method is overridden for instances of a class, as defined by
+	 * JLS §8.4.8.1.
+	 *
+	 * <p>
+	 * The method is overridden when a class from {@code subclass} up to, but not
+	 * including, the method's declaring class declares an instance method with the
+	 * same name and parameter types that overrides it:
+	 * </p>
+	 * <ul>
+	 * <li>A public or protected method is overridden by any such method.</li>
+	 * <li>A package-private method is overridden only by a method declared in the
+	 * same runtime package, i.e., with the same package name and class loader. A
+	 * class in another package overrides it only transitively, by overriding a
+	 * public or protected method that overrides it in the same package.</li>
+	 * <li>A private or static method is never overridden.</li>
+	 * </ul>
+	 * <p>
+	 * A private or static method never overrides. Neither does a visibility bridge
+	 * (see {@link #isOverrideBridge(Method, Method[])}), which forwards to the
+	 * method it appears to override.
+	 * </p>
+	 * <p>
+	 * Only {@code subclass} and its superclasses are examined, so a method
+	 * declared by an interface is overridden only by a method declared by a
+	 * class.
+	 * </p>
+	 *
+	 * @param method   method
+	 * @param subclass class to check, typically the runtime class of an instance
+	 * @return true if {@code subclass}, or a superclass of {@code subclass} that is
+	 *         a subclass of the method's declaring class, declares a method that
+	 *         overrides {@code method}; false if not, including when
+	 *         {@code subclass} is the declaring class or isn't a subclass of it
+	 */
+	static boolean isOverridden(Method method, Class<?> subclass) {
+		final var modifiers = method.getModifiers();
+		if (Modifier.isPrivate(modifiers) || Modifier.isStatic(modifiers))
+			return false;
+
+		final var declaringClass = method.getDeclaringClass();
+		if (!declaringClass.isAssignableFrom(subclass))
+			return false;
+
+		for (Class<?> c = subclass; c != null && c != declaringClass; c = c.getSuperclass()) {
+			final var declaredMethods = c.getDeclaredMethods();
+			for (final var candidate : declaredMethods)
+				if (overrides(candidate, method, declaredMethods))
+					return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Determines if a method declared by a subclass directly overrides a
+	 * non-private, non-static method declared by a superclass.
+	 *
+	 * @param candidate       method declared by the subclass
+	 * @param method          method declared by the superclass
+	 * @param declaredMethods all methods declared by the subclass
+	 * @return true if {@code candidate} overrides {@code method}
+	 */
+	private static boolean overrides(Method candidate, Method method, Method[] declaredMethods) {
+		if (!candidate.getName().equals(method.getName()) //
+				|| !Arrays.equals(candidate.getParameterTypes(), method.getParameterTypes()))
+			return false;
+
+		final var candidateModifiers = candidate.getModifiers();
+		if (Modifier.isPrivate(candidateModifiers) //
+				|| Modifier.isStatic(candidateModifiers) //
+				|| (candidate.isBridge() && !isOverrideBridge(candidate, declaredMethods)))
+			return false;
+
+		final var modifiers = method.getModifiers();
+		if (Modifier.isPublic(modifiers) || Modifier.isProtected(modifiers))
+			return true;
+
+		final var declaringClass = method.getDeclaringClass();
+		final var candidateClass = candidate.getDeclaringClass();
+		return declaringClass.getPackageName().equals(candidateClass.getPackageName()) //
+				&& declaringClass.getClassLoader() == candidateClass.getClassLoader();
+	}
+
+	/**
+	 * Determines if a bridge method forwards to an override declared by the same
+	 * class.
+	 *
+	 * <p>
+	 * javac emits two kinds of bridge:
+	 * </p>
+	 * <ul>
+	 * <li>A generic or covariant bridge, e.g. {@code get(Object)} forwarding to
+	 * the class's own {@code get(String)}, which overrides the inherited method
+	 * the bridge's signature matches.</li>
+	 * <li>A visibility bridge, which a public class declares for each public
+	 * method it inherits from a non-public superclass. It forwards to the
+	 * inherited method, which is not overridden.</li>
+	 * </ul>
+	 * <p>
+	 * A bridge is taken as an override bridge when the class also declares a
+	 * non-synthetic method with the same name and number of parameters. A
+	 * visibility bridge for a method that the class only overloads with the same
+	 * number of parameters is therefore treated as an override bridge, and hides
+	 * the inherited method.
+	 * </p>
+	 *
+	 * @param bridge          bridge method
+	 * @param declaredMethods all methods declared by the bridge's class
+	 * @return true if the bridge forwards to an override; false if it is a
+	 *         visibility bridge
+	 */
+	static boolean isOverrideBridge(Method bridge, Method[] declaredMethods) {
+		for (final var method : declaredMethods)
+			if (!method.isSynthetic() //
+					&& method.getName().equals(bridge.getName()) //
+					&& method.getParameterCount() == bridge.getParameterCount())
+				return true;
+		return false;
 	}
 
 	private TypeUtils() {

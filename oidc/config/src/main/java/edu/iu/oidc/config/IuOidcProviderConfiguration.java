@@ -81,6 +81,21 @@ public interface IuOidcProviderConfiguration {
 	 * used when no particular algorithm is called for.
 	 * </p>
 	 *
+	 * <p>
+	 * Every key <em>must</em> have a {@code kid}, unique across the whole set,
+	 * signing and encryption keys alike. The provider names the {@code kid} in the
+	 * header of everything it signs and verifies its own signatures by exact
+	 * {@code kid}, as
+	 * <a href="https://openid.net/specs/openid-connect-core-1_0.html#Signing">OpenID
+	 * Connect Core 1.0 &sect;10.1</a> requires of a JWK Set holding more than one
+	 * key; a key without one, or sharing another's, is refused as a configuration
+	 * fault wherever the set is read. To rotate, add the new key with a distinct
+	 * {@code kid} ahead of the old one, and keep the old one until everything it
+	 * signed has expired &mdash; refresh tokens, the longest-lived, included.
+	 * Removing it sooner leaves outstanding refresh tokens unredeemable and
+	 * outstanding access tokens unverifiable.
+	 * </p>
+	 *
 	 * @return issuer keys
 	 */
 	Iterable<WebKey> getJwks();

@@ -194,10 +194,11 @@ class ComponentResource<T> implements IuResource<T> {
 	public void postConstruct() {
 		if (shared) {
 			final var i = get();
-			final var impl = IuType.of(i.getClass());
-			impl.annotatedMethods(PostConstruct.class).forEach(m -> IuException.unchecked(() -> {
+			// superclass first, exactly once, overrides skipped; see TypeTemplate#destroy
+			final var impl = TypeFactory.resolveRawClass(i.getClass());
+			impl.lifecycleMethods(PostConstruct.class).forEach(m -> IuException.unchecked(() -> {
 				LOG.config("post construct exec " + m + " " + i);
-				return m.exec(i);
+				return m.invoke(i);
 			}));
 		} else
 			throw new IllegalStateException("not shared");
@@ -207,11 +208,24 @@ class ComponentResource<T> implements IuResource<T> {
 	public void preDestroy() {
 		if (shared) {
 			final var i = get();
-			final var impl = IuType.of(i.getClass());
-			impl.annotatedMethods(PreDestroy.class).forEach(m -> IuException.unchecked(() -> {
-				LOG.config("pre destroy exec " + m + " " + i);
-				return m.exec(i);
-			}));
+			final var impl = TypeFactory.resolveRawClass(i.getClass());
+			Throwable e = null;
+			for (final var m : impl.lifecycleMethods(PreDestroy.class))
+				e = IuException.suppress(e, () -> {
+					LOG.config("pre destroy exec " + m + " " + i);
+					m.invoke(i);
+				});
+
+			// interceptors are destroyed with their target; see TypeTemplate#destroy
+			final var interceptorFailure = InterceptorInstances.release(i);
+			if (interceptorFailure != null)
+				if (e == null)
+					e = interceptorFailure;
+				else
+					e.addSuppressed(interceptorFailure);
+
+			if (e != null)
+				throw IuException.unchecked(e);
 		} else
 			throw new IllegalStateException("not shared");
 	}

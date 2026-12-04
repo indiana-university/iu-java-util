@@ -1,4 +1,34 @@
-/* Copyright © 2026 Indiana University. BSD 3-Clause License. */
+/*
+ * Copyright © 2026 Indiana University
+ * All rights reserved.
+ *
+ * BSD 3-Clause License
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ * 
+ * - Redistributions of source code must retain the above copyright notice, this
+ *   list of conditions and the following disclaimer.
+ * 
+ * - Redistributions in binary form must reproduce the above copyright notice,
+ *   this list of conditions and the following disclaimer in the documentation
+ *   and/or other materials provided with the distribution.
+ * 
+ * - Neither the name of the copyright holder nor the names of its
+ *   contributors may be used to endorse or promote products derived from
+ *   this software without specific prior written permission.
+ * 
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
 package iu.dao;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -6,6 +36,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -304,6 +335,60 @@ public class JdbcDaoTest {
 		// A class with no no-argument constructor cannot back a query result.
 		assertThrows(IllegalArgumentException.class,
 				() -> dao.getQuery(NoDefaultConstructor.class, "select first_name, age").getResults());
+	}
+
+	@Test
+	public void testARollbackOnlyTransactionKeepsItsOwnCache() {
+		final var jdbc = new Jdbc();
+		final var resources = new HashMap<Object, Object>();
+		final var dao = new JdbcDao(jdbc.dataSource(), transactionManager(Status.STATUS_MARKED_ROLLBACK),
+				registry(resources), builder());
+		final var params = Map.of("id", 1);
+		assertEquals("Ada", dao.loadBean(Bean.class, params).getFirstName());
+		final var prepared = jdbc.prepared.get();
+		assertEquals("Ada", dao.loadBean(Bean.class, params).getFirstName());
+		assertEquals(prepared, jdbc.prepared.get(), "a rollback-only transaction read through its own cache");
+		assertFalse(resources.isEmpty());
+	}
+
+	@Test
+	public void testACompletingTransactionReadsThrough() {
+		final var jdbc = new Jdbc();
+		final var resources = new HashMap<Object, Object>();
+		final var dao = new JdbcDao(jdbc.dataSource(), transactionManager(Status.STATUS_COMMITTING),
+				registry(resources), builder());
+		final var params = Map.of("id", 1);
+		dao.loadBean(Bean.class, params);
+		final var prepared = jdbc.prepared.get();
+		dao.loadBean(Bean.class, params);
+		assertEquals(prepared + 1, jdbc.prepared.get());
+		assertTrue(resources.isEmpty(), "a completing transaction was given a cache");
+	}
+
+	/** Interface entity exposing a mutable value. */
+	@Entity
+	@Table(name = "blob", schema = "s")
+	public interface BlobView {
+		@Id
+		@Column(name = "ID")
+		String getId();
+
+		@Column(name = "DATA")
+		Object getData();
+	}
+
+	@Test
+	public void testAnInterfaceEntityAnswersAMutableValueWithACopy() {
+		final var data = new byte[] { 1, 2 };
+		final var row = new LinkedHashMap<String, Object>();
+		row.put("ID", "a");
+		row.put("DATA", data);
+
+		final var view = daoOver(row).getBeanQuery(BlobView.class, List.of()).getSingleResult();
+		final var first = (byte[]) view.getData();
+		assertNotSame(data, first);
+		first[0] = 9;
+		assertEquals(1, ((byte[]) view.getData())[0], "a reader modified the view's snapshot");
 	}
 
 	@Test

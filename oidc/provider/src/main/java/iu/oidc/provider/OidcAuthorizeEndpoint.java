@@ -236,6 +236,15 @@ public class OidcAuthorizeEndpoint {
 			throw deny("invalid_request", "Unregistered redirect_uri");
 		}
 
+		// refused here as well as at the token endpoint, so no code is issued to a
+		// registration that could never authenticate to redeem it
+		try {
+			ClientAuthenticator.requireUnmixed(client.getEndpoints());
+		} catch (IllegalStateException e) {
+			LOG.log(Level.INFO, e, () -> "authorize-deny:mixed-authorization:" + clientId);
+			throw deny("invalid_client", e.getMessage());
+		}
+
 		final var state = request.getState();
 		try {
 			return grant(request, clientId, endpoint, state);
@@ -300,6 +309,15 @@ public class OidcAuthorizeEndpoint {
 		final var scopes = scopes(scope);
 		final var issuerUri = issuer.issuer();
 		final var resources = requestedResources(request, endpoint, issuerUri, scopes);
+
+		// a request with no scope asks for nothing, whether or not it names a resource:
+		// the token endpoint derives the audience from the granted scope, so the code
+		// would spend itself on invalid_target. Checked first so a request missing the
+		// parameter is told so, rather than that its (absent) scope has no resource.
+		// Every requested scope is checked below to be granted by a selected resource,
+		// so a non-empty request always names one
+		if (scopes.isEmpty())
+			throw new AuthorizationError("invalid_scope", "No scope was requested");
 
 		// no resource selected by either parameter is no different from a resource
 		// registering no scope: nothing here would ever resolve to an audience, so no
@@ -491,13 +509,25 @@ public class OidcAuthorizeEndpoint {
 	/**
 	 * Determines whether an established principal's authentication has expired.
 	 *
+	 * <p>
+	 * An authentication that doesn't say when it happened reads as expired too,
+	 * the same way one that names no end does: {@code auth_time} and a refresh
+	 * token's lifetime are both measured from that instant, so a grant issued
+	 * without one could not be aged. Refusing it here, before a code is issued,
+	 * is what keeps the failure from landing at the token endpoint after the code
+	 * has already been spent.
+	 * </p>
+	 *
 	 * @param principal established principal
 	 * @return true if {@link IuOidcAuthenticatedPrincipal#getExpires()} is absent
-	 *         or in the past
+	 *         or in the past, or if
+	 *         {@link IuOidcAuthenticatedPrincipal#getAuthnInstant()} is absent
 	 */
 	private static boolean isExpired(IuOidcAuthenticatedPrincipal principal) {
 		final var expires = principal.getExpires();
-		return expires == null || expires.isBefore(Instant.now());
+		return expires == null //
+				|| expires.isBefore(Instant.now()) //
+				|| principal.getAuthnInstant() == null;
 	}
 
 	/**

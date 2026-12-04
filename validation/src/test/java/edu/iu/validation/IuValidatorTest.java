@@ -33,6 +33,7 @@ package edu.iu.validation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -57,6 +58,7 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
 
 @SuppressWarnings("javadoc")
@@ -146,6 +148,51 @@ public class IuValidatorTest {
 		Integer getNumber();
 	}
 
+	public interface RequiredOptional {
+		@NotNull
+		Optional<String> getRequired();
+	}
+
+	public interface SizedOptional {
+		@Size(max = 3)
+		Optional<String> getCode();
+	}
+
+	public interface Measured {
+		@Min(0)
+		Double getRatio();
+
+		@Positive
+		String getAmount();
+	}
+
+	public record Person(@NotBlank String name, List<@NotBlank String> tags, @Valid Address address,
+			Optional<@NotNull Integer> rank) {
+	}
+
+	public static class PublicFields {
+		@NotNull
+		public String name;
+
+		@Size(max = 2)
+		public List<String> items;
+
+		@NotNull
+		public transient String ignoredTransient;
+
+		@NotNull
+		public static String ignoredStatic;
+	}
+
+	public static class FieldAndGetter {
+		@Size(max = 1)
+		public String value = "x";
+
+		public String getValue() {
+			return "from getter";
+		}
+	}
+
 	public static class Node {
 		@NotNull
 		private String label;
@@ -192,6 +239,12 @@ public class IuValidatorTest {
 		}
 
 		public void tag(List<@NotBlank String> tags) {
+		}
+
+		public void maybe(@NotNull Optional<String> maybe) {
+		}
+
+		public void maybeText(Optional<@NotBlank String> text) {
 		}
 	}
 
@@ -478,8 +531,112 @@ public class IuValidatorTest {
 		final var present = Beans.of(Basket.class, Map.of("getMaybe", Optional.of("")));
 		assertEquals(Set.of("maybe"), paths(IuValidator.validate(Basket.class, present)));
 
-		final var absent = Beans.of(Basket.class, Map.of("getMaybe", Optional.empty()));
-		assertTrue(IuValidator.validate(Basket.class, absent).isValid());
+		// an empty Optional presents null to its element constraints, and
+		// @NotBlank rejects null
+		final var empty = Beans.of(Basket.class, Map.of("getMaybe", Optional.empty()));
+		assertEquals(Set.of("maybe"), paths(IuValidator.validate(Basket.class, empty)));
+
+		// a null Optional has no element to check
+		assertTrue(IuValidator.validate(Basket.class, Beans.of(Basket.class)).isValid());
+
+		final var valid = Beans.of(Basket.class, Map.of("getMaybe", Optional.of("x")));
+		assertTrue(IuValidator.validate(Basket.class, valid).isValid());
+	}
+
+	@Test
+	public void testNotNullOnAnOptionalConstrainsTheOptionalItself() {
+		// the specification's Optional extractor is not @UnwrapByDefault, so an
+		// empty Optional is a non-null reference and satisfies @NotNull
+		assertTrue(IuValidator.validate(RequiredOptional.class,
+				Beans.of(RequiredOptional.class, Map.of("getRequired", Optional.empty()))).isValid());
+		assertTrue(IuValidator.validate(RequiredOptional.class,
+				Beans.of(RequiredOptional.class, Map.of("getRequired", Optional.of("x")))).isValid());
+
+		final var absent = IuValidator.validate(RequiredOptional.class, Beans.of(RequiredOptional.class));
+		assertEquals(Set.of("required @NotNull must not be null"), described(absent));
+		assertNull(absent.iterator().next().invalidValue());
+	}
+
+	@Test
+	public void testAPropertyConstraintWithNoRuleForOptionalIsADeclarationError() {
+		final var bean = Beans.of(SizedOptional.class, Map.of("getCode", Optional.of("abcd")));
+		final var e = assertThrows(UnsupportedOperationException.class,
+				() -> IuValidator.validate(SizedOptional.class, bean));
+		assertTrue(e.getMessage().startsWith("@Size cannot be applied to " + SizedOptional.class.getName() + ".code: "),
+				e::getMessage);
+
+		// a null reference is absent, as for any other type
+		assertTrue(IuValidator.validate(SizedOptional.class, Beans.of(SizedOptional.class)).isValid());
+	}
+
+	@Test
+	public void testAnOptionalTargetConstrainsTheOptionalItself() throws Exception {
+		final var parameter = parameterOf("maybe", Optional.class);
+		assertTrue(IuValidator.validate(parameter, "maybe", Optional.empty()).isValid());
+		assertTrue(IuValidator.validate(parameter, Optional.of("x")).isValid());
+		assertEquals(Set.of("maybe"), paths(IuValidator.validate(parameter, "maybe", null)));
+	}
+
+	@Test
+	public void testAnOptionalTargetPresentsItsContentsToElementConstraints() throws Exception {
+		final var parameter = parameterOf("maybeText", Optional.class);
+		assertEquals(Set.of("text"), paths(IuValidator.validate(parameter, "text", Optional.empty())));
+		assertEquals(Set.of("text"), paths(IuValidator.validate(parameter, "text", Optional.of(" "))));
+		assertTrue(IuValidator.validate(parameter, "text", Optional.of("x")).isValid());
+		assertTrue(IuValidator.validate(parameter, "text", null).isValid());
+	}
+
+	@Test
+	public void testANonFiniteNumberIsAViolationRatherThanAnError() {
+		for (final var value : List.of(Double.NaN, Double.NEGATIVE_INFINITY)) {
+			final var result = IuValidator.validate(Measured.class,
+					Beans.of(Measured.class, Map.of("getRatio", value)));
+			assertEquals(Set.of("ratio"), paths(result));
+		}
+		assertTrue(IuValidator
+				.validate(Measured.class, Beans.of(Measured.class, Map.of("getRatio", Double.POSITIVE_INFINITY)))
+				.isValid());
+
+		final var text = IuValidator.validate(Measured.class,
+				Beans.of(Measured.class, Map.of("getAmount", "twelve")));
+		assertEquals(Set.of("amount"), paths(text));
+	}
+
+	// ---- records and public fields ------------------------------------------
+
+	@Test
+	public void testARecordIsValidatedByComponent() {
+		final var result = IuValidator.validate(Person.class,
+				new Person(" ", List.of("ok", ""), address(""), Optional.empty()));
+		assertEquals(Set.of("address.street", "name", "rank", "tags[1]"), paths(result));
+
+		assertTrue(IuValidator.validate(new Person("x", List.of("ok"), address("ok"), Optional.of(1))).isValid());
+	}
+
+	@Test
+	public void testARecordComponentRuleIsReportedOnce() {
+		final var result = IuValidator.validate(new Person(null, null, null, null));
+		assertEquals(1, result.count());
+		assertEquals(Set.of("name @NotBlank must not be blank"), described(result));
+	}
+
+	@Test
+	public void testPublicFieldsAreValidated() {
+		final var fields = new PublicFields();
+		fields.items = List.of("a", "b", "c");
+		final var result = IuValidator.validate(fields);
+		assertEquals(Set.of("items", "name"), paths(result));
+
+		fields.name = "x";
+		fields.items = List.of();
+		assertTrue(IuValidator.validate(fields).isValid());
+	}
+
+	@Test
+	public void testAGetterIsReadInPreferenceToAPublicField() {
+		final var result = IuValidator.validate(new FieldAndGetter());
+		assertEquals(1, result.count());
+		assertEquals("from getter", result.iterator().next().invalidValue());
 	}
 
 	@Test

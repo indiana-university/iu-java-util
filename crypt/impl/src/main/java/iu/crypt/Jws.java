@@ -33,6 +33,7 @@ package iu.crypt;
 
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.security.MessageDigest;
 import java.security.Signature;
 import java.security.spec.MGF1ParameterSpec;
 import java.security.spec.PSSParameterSpec;
@@ -112,7 +113,16 @@ public class Jws implements WebSignature {
 		if (protectedHeader != null)
 			for (final var name : protectedHeader.names()) {
 				final var param = Param.from(name);
-				final var type = param == null ? Jose.getExtension(name).type() : param.type;
+				final java.lang.reflect.Type type;
+				if (param == null) {
+					final var extension = Jose.findExtension(name);
+					if (extension == null)
+						// RFC 7515 Section 4: a parameter not understood is ignored;
+						// Jose rejects it when listed as critical
+						continue;
+					type = extension.type();
+				} else
+					type = param.type;
 				Object value = protectedHeader.get(name, type);
 
 				final Object headerValue;
@@ -153,7 +163,7 @@ public class Jws implements WebSignature {
 		final var dataToSign = IuText.utf8(signingInput);
 
 		if (algorithm.algorithm.startsWith("Hmac")) {
-			if (!Arrays.equals(signature, IuException.unchecked(() -> {
+			if (!MessageDigest.isEqual(signature, IuException.unchecked(() -> {
 				final var mac = Mac.getInstance(algorithm.algorithm);
 				mac.init(new SecretKeySpec(key.getKey(), "Hmac"));
 				return mac.doFinal(dataToSign);

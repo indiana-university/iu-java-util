@@ -87,7 +87,7 @@ public class OidcJoseTest {
 
 	@Test
 	void testSignsWithTheIssuerKeysOwnAlgorithm() {
-		final var issuerKey = issuerKey(null);
+		final var issuerKey = issuerKey(IdGenerator.generateId());
 		final var signed = OidcJose.sign(CLAIMS, "JWT", issuerKey);
 
 		final var jws = WebSignedPayload.parse(signed);
@@ -106,8 +106,16 @@ public class OidcJoseTest {
 	}
 
 	@Test
-	void testAnIssuerKeyWithNoIdNamesNone() {
-		assertNull(header(OidcJose.sign(CLAIMS, "JWT", issuerKey(null))).getKeyId());
+	void testAnIssuerKeyMustBeNamed() {
+		// what an unnamed key signed couldn't be told apart from what any other key
+		// signed once a rotation puts a second key in the set, so it signs nothing
+		final var issuerKey = issuerKey(null);
+		final var audienceKey = audienceKey(IdGenerator.generateId());
+		assertEquals("Missing issuer key kid", assertThrows(NullPointerException.class, //
+				() -> OidcJose.sign(CLAIMS, "JWT", issuerKey)).getMessage());
+		assertEquals("Missing issuer key kid", assertThrows(NullPointerException.class, //
+				() -> OidcJose.signAndEncrypt(CLAIMS, "JWT", issuerKey, audienceKey,
+						Encryption.AES_128_CBC_HMAC_SHA_256)).getMessage());
 	}
 
 	@Test
@@ -142,31 +150,42 @@ public class OidcJoseTest {
 		// the signature is inside the encryption, so the audience authenticates the
 		// claims only after decrypting
 		IuTestLogger.allow("iu.crypt", Level.FINE);
-		final var jws = WebSignedPayload.parse(jwe.decryptText(audienceKey));
+		final var signed = jwe.decryptText(audienceKey);
+		final var jws = WebSignedPayload.parse(signed);
 		assertEquals(CLAIMS, IuText.utf8(jws.getPayload()));
 		assertDoesNotThrow(() -> jws.verify(issuerKey));
+
+		// and the signature inside names the issuer key in its protected header, which
+		// is where a verifier reads the kid it selects a key by
+		assertEquals(issuerKey.getKeyId(), WebCryptoHeader.getProtectedHeader(signed).getKeyId());
+	}
+
+	@Test
+	void testTheProtectedHeaderNamesTheIssuerKey() {
+		final var keyId = IdGenerator.generateId();
+		assertEquals(keyId, WebCryptoHeader.getProtectedHeader(OidcJose.sign(CLAIMS, "JWT", issuerKey(keyId))).getKeyId());
 	}
 
 	@Test
 	void testTheEncryptionNamesTheAudienceKey() {
 		final var keyId = IdGenerator.generateId();
-		final var encrypted = OidcJose.signAndEncrypt(CLAIMS, "JWT", issuerKey(null), audienceKey(keyId),
-				Encryption.AES_128_CBC_HMAC_SHA_256);
+		final var encrypted = OidcJose.signAndEncrypt(CLAIMS, "JWT", issuerKey(IdGenerator.generateId()),
+				audienceKey(keyId), Encryption.AES_128_CBC_HMAC_SHA_256);
 
 		assertEquals(keyId, WebEncryption.parse(encrypted).getRecipients().iterator().next().getHeader().getKeyId());
 	}
 
 	@Test
 	void testAnAudienceKeyWithNoIdNamesNone() {
-		final var encrypted = OidcJose.signAndEncrypt(CLAIMS, "JWT", issuerKey(null), audienceKey(null),
-				Encryption.AES_128_CBC_HMAC_SHA_256);
+		final var encrypted = OidcJose.signAndEncrypt(CLAIMS, "JWT", issuerKey(IdGenerator.generateId()),
+				audienceKey(null), Encryption.AES_128_CBC_HMAC_SHA_256);
 
 		assertNull(WebEncryption.parse(encrypted).getRecipients().iterator().next().getHeader().getKeyId());
 	}
 
 	@Test
 	void testAnAudienceKeyMustDeclareAnAlgorithm() {
-		final var issuerKey = issuerKey(null);
+		final var issuerKey = issuerKey(IdGenerator.generateId());
 		final var audienceKey = keyWithNoAlgorithm();
 		assertEquals("Missing audience key algorithm", assertThrows(NullPointerException.class, //
 				() -> OidcJose.signAndEncrypt(CLAIMS, "JWT", issuerKey, audienceKey,

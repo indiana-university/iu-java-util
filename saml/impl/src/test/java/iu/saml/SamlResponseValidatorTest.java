@@ -37,12 +37,14 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -61,7 +63,10 @@ import java.util.logging.Level;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.opensaml.core.xml.config.XMLObjectProviderRegistrySupport;
+import org.opensaml.saml.common.SAMLVersion;
 import org.opensaml.saml.common.assertion.ValidationContext;
+import org.opensaml.saml.common.assertion.ValidationResult;
 import org.opensaml.saml.saml2.assertion.SAML20AssertionValidator;
 import org.opensaml.saml.saml2.assertion.SAML2AssertionValidationParameters;
 import org.opensaml.saml.saml2.assertion.impl.AudienceRestrictionConditionValidator;
@@ -205,7 +210,6 @@ public class SamlResponseValidatorTest {
 
 		doNothing().when(validator).validateSignature(response);
 		doReturn(IuIterable.iter(authnAssertion)).when(validator).validateAssertions(response);
-		doNothing().when(validator).verifySubjectConfirmation();
 		IuTestLogger.expect(SamlResponseValidator.class.getName(), Level.FINE, "saml:pre-validate\n" + responseXml);
 
 		final var error = assertThrows(IllegalStateException.class, () -> validator.validate(response));
@@ -241,7 +245,6 @@ public class SamlResponseValidatorTest {
 
 		doNothing().when(validator).validateSignature(response);
 		doReturn(IuIterable.iter(authnAssertion)).when(validator).validateAssertions(response);
-		doNothing().when(validator).verifySubjectConfirmation();
 		IuTestLogger.expect(SamlResponseValidator.class.getName(), Level.FINE, "saml:pre-validate\n" + responseXml);
 		IuTestLogger.expect(SamlResponseValidator.class.getName(), Level.FINE,
 				"saml:post-validate:" + name + ":" + entityId + " @" + authnInstant + "; issuer: " + entityId + " @"
@@ -324,6 +327,7 @@ public class SamlResponseValidatorTest {
 					assertNull(ctx.arguments().get(3));
 					assertEquals(trustEngine, ctx.arguments().get(4));
 					assertEquals(mockValidator.constructed().get(0), ctx.arguments().get(5));
+					assertDoesNotThrow(() -> when(a.validate(any(), any())).thenReturn(ValidationResult.VALID));
 				});
 				final var mockSamlAssertion = mockConstruction(SamlAssertion.class, (a, ctx) -> {
 					if (authnAssertion.equals(ctx.arguments().get(0))) {
@@ -366,9 +370,9 @@ public class SamlResponseValidatorTest {
 
 			IuTestLogger.expect(SamlResponseValidator.class.getName(), Level.FINE, "saml:pre-validate\n" + responseXml);
 			IuTestLogger.expect(SamlResponseValidator.class.getName(), Level.FINE,
-					"saml:valid-assertion\n" + authnAssertionXml);
-			IuTestLogger.expect(SamlResponseValidator.class.getName(), Level.FINE,
 					"saml:valid-assertion\n" + assertionXml);
+			IuTestLogger.expect(SamlResponseValidator.class.getName(), Level.FINE,
+					"saml:valid-assertion\n" + authnAssertionXml);
 			IuTestLogger.expect(SamlResponseValidator.class.getName(), Level.FINE,
 					"saml:subject-confirmation\n" + subjectConfirmationXml);
 			IuTestLogger.expect(SamlResponseValidator.class.getName(), Level.FINE,
@@ -379,8 +383,12 @@ public class SamlResponseValidatorTest {
 			final var principal = assertDoesNotThrow(() -> validator.validate(response));
 			assertDoesNotThrow(() -> verify(mockValidator.constructed().get(0)).validate(signature));
 			assertDoesNotThrow(() -> verify(trustEngine).validate(signature, mockCriteriaSet.constructed().get(0)));
-			assertDoesNotThrow(() -> verify(mockAssertionValidator.constructed().get(0)).validate(authnAssertion,
+			// a context of its own for each assertion
+			assertEquals(2, mockValidationContext.constructed().size());
+			assertDoesNotThrow(() -> verify(mockAssertionValidator.constructed().get(0)).validate(assertion,
 					mockValidationContext.constructed().get(0)));
+			assertDoesNotThrow(() -> verify(mockAssertionValidator.constructed().get(0)).validate(authnAssertion,
+					mockValidationContext.constructed().get(1)));
 
 			assertEquals(name, principal.getName());
 			assertEquals(authnAuthority, principal.getAuthnAuthority());
@@ -389,6 +397,126 @@ public class SamlResponseValidatorTest {
 			final var assertions = principal.getAssertions().iterator();
 			assertEquals(mockSamlAssertion.constructed().get(0), assertions.next());
 			assertEquals(mockSamlAssertion.constructed().get(1), assertions.next());
+		}
+	}
+
+	@Test
+	void testRequiresConfiguredIssuer() {
+		final var trustEngine = mock(ExplicitKeySignatureTrustEngine.class);
+		assertEquals("Missing IDP entity ID", assertThrows(NullPointerException.class,
+				() -> new SamlResponseValidator(postUri, null, sessionId, remoteAddr, config, trustEngine))
+				.getMessage());
+		assertEquals("IDP entity ID is not a configured identity provider",
+				assertThrows(IllegalArgumentException.class, () -> new SamlResponseValidator(postUri,
+						IdGenerator.generateId(), sessionId, remoteAddr, config, trustEngine)).getMessage());
+	}
+
+	@Test
+	void testAssertionIssuerMustMatchResponseIssuer() {
+		// both IdPs are configured, but the response was issued by entityId
+		final var otherEntityId = IdGenerator.generateId();
+		when(config.getIdentityProviderEntityIds()).thenReturn(IuIterable.iter(entityId, otherEntityId));
+		final var trustEngine = mock(ExplicitKeySignatureTrustEngine.class);
+
+		IuTestLogger.expect(SamlResponseValidator.class.getName(), Level.FINE, "SamlResponseValidator spEntityId: "
+				+ spEntityId + "; postUri: " + postUri + "; allowedRange: \\[\\]; staticParams: .*");
+		final var validator = new SamlResponseValidator(postUri, entityId, sessionId, remoteAddr, config,
+				trustEngine);
+
+		final var builders = XMLObjectProviderRegistrySupport.getBuilderFactory();
+		for (final var assertionIssuer : new String[] { otherEntityId, null }) {
+			final var assertion = (Assertion) builders.getBuilder(Assertion.DEFAULT_ELEMENT_NAME)
+					.buildObject(Assertion.DEFAULT_ELEMENT_NAME);
+			assertion.setID(IdGenerator.generateId());
+			assertion.setVersion(SAMLVersion.VERSION_20);
+			assertion.setIssueInstant(Instant.now());
+			if (assertionIssuer != null) {
+				final var issuer = (Issuer) builders.getBuilder(Issuer.DEFAULT_ELEMENT_NAME)
+						.buildObject(Issuer.DEFAULT_ELEMENT_NAME);
+				issuer.setValue(assertionIssuer);
+				assertion.setIssuer(issuer);
+			}
+
+			final var error = assertThrows(IllegalArgumentException.class,
+					() -> validator.validateAssertion(assertion));
+			assertTrue(error.getMessage().startsWith("SAML assertion validation result INVALID: ")
+					&& error.getMessage().contains("Issuer"), error::getMessage);
+			verify(trustEngine, never()).getCredentialResolver();
+		}
+	}
+
+	@Test
+	void testValidateAssertionNotValid() {
+		final var trustEngine = mock(ExplicitKeySignatureTrustEngine.class);
+		final var assertion = mock(Assertion.class);
+		final var message = IdGenerator.generateId();
+
+		for (final var result : new ValidationResult[] { ValidationResult.INVALID, ValidationResult.INDETERMINATE })
+			try (final var mockAssertionValidator = mockConstruction(SAML20AssertionValidator.class, (a, ctx) -> {
+				assertDoesNotThrow(() -> when(a.validate(eq(assertion), any())).thenAnswer(inv -> {
+					final ValidationContext context = inv.getArgument(1);
+					context.getValidationFailureMessages().add(message);
+					return result;
+				}));
+			}); final var mockSamlAssertion = mockConstruction(SamlAssertion.class)) {
+				IuTestLogger.expect(SamlResponseValidator.class.getName(), Level.FINE,
+						"SamlResponseValidator spEntityId: " + spEntityId + "; postUri: " + postUri
+								+ "; allowedRange: \\[\\]; staticParams: .*");
+				final var validator = new SamlResponseValidator(postUri, entityId, sessionId, remoteAddr, config,
+						trustEngine);
+				final var response = mock(Response.class);
+				when(response.getAssertions()).thenReturn(List.of(assertion));
+
+				final var error = assertThrows(IllegalArgumentException.class,
+						() -> validator.validateAssertions(response));
+				assertEquals("SAML assertion validation result " + result + ": [" + message + "]",
+						error.getMessage());
+				assertEquals(0, mockSamlAssertion.constructed().size());
+			}
+	}
+
+	@Test
+	void testSubjectConfirmationDoesNotVouchForAnotherAssertion() {
+		final var trustEngine = mock(ExplicitKeySignatureTrustEngine.class);
+
+		// confirmed, but has no AuthnStatement
+		final var confirmedAssertion = mock(Assertion.class);
+		final var confirmedAssertionXml = "<Assertion>" + IdGenerator.generateId() + "</Assertion>";
+		when(confirmedAssertion.getDOM()).thenReturn(XmlDomUtil.parse(confirmedAssertionXml).getDocumentElement());
+
+		// has an AuthnStatement, but no subject confirmation of its own
+		final var authnAssertion = mock(Assertion.class);
+		final var authnAssertionXml = "<Assertion>" + IdGenerator.generateId() + "</Assertion>";
+		when(authnAssertion.getDOM()).thenReturn(XmlDomUtil.parse(authnAssertionXml).getDocumentElement());
+
+		final var subjectConfirmation = mock(SubjectConfirmation.class);
+
+		IuTestLogger.expect(SamlResponseValidator.class.getName(), Level.FINE, "SamlResponseValidator spEntityId: "
+				+ spEntityId + "; postUri: " + postUri + "; allowedRange: \\[\\]; staticParams: .*");
+		try (final var mockAssertionValidator = mockConstruction(SAML20AssertionValidator.class, (a, ctx) -> {
+			assertDoesNotThrow(() -> when(a.validate(any(), any())).thenAnswer(inv -> {
+				if (confirmedAssertion.equals(inv.getArgument(0))) {
+					final ValidationContext context = inv.getArgument(1);
+					context.getDynamicParameters().put(
+							SAML2AssertionValidationParameters.CONFIRMED_SUBJECT_CONFIRMATION, subjectConfirmation);
+				}
+				return ValidationResult.VALID;
+			}));
+		}); final var mockSamlAssertion = mockConstruction(SamlAssertion.class, (a, ctx) -> {
+			if (authnAssertion.equals(ctx.arguments().get(0)))
+				when(a.getAuthnInstant()).thenReturn(Instant.now());
+		})) {
+			final var validator = new SamlResponseValidator(postUri, entityId, sessionId, remoteAddr, config,
+					trustEngine);
+			final var response = mock(Response.class);
+			when(response.getAssertions()).thenReturn(List.of(confirmedAssertion, authnAssertion));
+
+			IuTestLogger.expect(SamlResponseValidator.class.getName(), Level.FINE,
+					"saml:valid-assertion\n" + confirmedAssertionXml);
+			IuTestLogger.expect(SamlResponseValidator.class.getName(), Level.FINE,
+					"saml:valid-assertion\n" + authnAssertionXml);
+			final var error = assertThrows(NullPointerException.class, () -> validator.validateAssertions(response));
+			assertTrue(error.getMessage().startsWith("Missing subject confirmation: "), error::getMessage);
 		}
 	}
 }

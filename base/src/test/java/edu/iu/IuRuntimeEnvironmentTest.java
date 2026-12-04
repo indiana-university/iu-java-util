@@ -38,6 +38,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.util.Locale;
+
 import org.junit.jupiter.api.Test;
 
 @SuppressWarnings("javadoc")
@@ -54,7 +56,22 @@ public class IuRuntimeEnvironmentTest {
 		assertNull(IuRuntimeEnvironment.envOptional(id));
 		final var e = assertThrows(NullPointerException.class, () -> IuRuntimeEnvironment.env(id));
 		assertEquals("Missing system property " + id + " or environment variable "
-				+ id.toUpperCase().replace('.', '_').replace('-', '_'), e.getMessage());
+				+ id.toUpperCase(Locale.ROOT).replace('.', '_').replace('-', '_'), e.getMessage());
+	}
+
+	@Test
+	public void testEnvNameIgnoresDefaultLocale() {
+		final var restore = Locale.getDefault();
+		try {
+			Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+			final var id = "iu.turkish-locale.missing";
+			final var e = assertThrows(NullPointerException.class, () -> IuRuntimeEnvironment.env(id));
+			// Turkish upper-cases 'i' to dotted capital I (U+0130) under the default locale
+			assertEquals("Missing system property " + id + " or environment variable IU_TURKISH_LOCALE_MISSING",
+					e.getMessage());
+		} finally {
+			Locale.setDefault(restore);
+		}
 	}
 
 	@Test
@@ -64,7 +81,7 @@ public class IuRuntimeEnvironmentTest {
 		assertNull(IuRuntimeEnvironment.envOptional(id));
 		final var e = assertThrows(NullPointerException.class, () -> IuRuntimeEnvironment.env(id));
 		assertEquals("Missing system property " + id + " or environment variable "
-				+ id.toUpperCase().replace('.', '_').replace('-', '_'), e.getMessage());
+				+ id.toUpperCase(Locale.ROOT).replace('.', '_').replace('-', '_'), e.getMessage());
 	}
 
 	@Test
@@ -171,7 +188,7 @@ public class IuRuntimeEnvironmentTest {
 		assertNull(IuRuntimeEnvironment.envOptional(id, a -> null));
 		final var e = assertThrows(NullPointerException.class, () -> IuRuntimeEnvironment.env(id, a -> null));
 		assertEquals("Invalid system property " + id + " or environment variable "
-				+ id.toUpperCase().replace('.', '_').replace('-', '_'), e.getMessage());
+				+ id.toUpperCase(Locale.ROOT).replace('.', '_').replace('-', '_'), e.getMessage());
 	}
 
 	private String id() {

@@ -1016,12 +1016,31 @@ public class IuJsonAdapterTest {
 		assertEquals(JsonValue.NULL, adapter.toJson(null));
 		assertNull(adapter.fromJson(JsonValue.NULL));
 
-		final var id = ZoneId.systemDefault();
-		final var text = IuJson.string(id.toString());
-		final var time = LocalDateTime.now().atZone(id);
-		final var value = new SimpleTimeZone(time.getOffset().getTotalSeconds() * 1000, id.getId());
-		assertEquals(text, adapter.toJson(value));
-		assertEquals(value, adapter.fromJson(text));
+		// a fixed-offset zone round-trips by its ID
+		for (final var id : new String[] { "UTC", "+05:30", "Etc/GMT+5" }) {
+			final var text = IuJson.string(id);
+			final var offset = ZoneId.of(id).getRules().getOffset(Instant.EPOCH).getTotalSeconds() * 1000;
+			final var value = new SimpleTimeZone(offset, id);
+			assertEquals(text, adapter.toJson(value));
+			assertEquals(value, adapter.fromJson(text));
+		}
+		assertEquals(-5 * 3600000, adapter.fromJson(IuJson.string("Etc/GMT+5")).getRawOffset());
+
+		// a zone that changes offset has rules SimpleTimeZone can't take from it
+		final var dst = assertThrows(IllegalArgumentException.class,
+				() -> adapter.fromJson(IuJson.string("America/New_York")));
+		assertEquals(
+				"SimpleTimeZone requires a fixed-offset zone; America/New_York changes offset, read it as TimeZone instead",
+				dst.getMessage());
+		assertThrows(IllegalArgumentException.class,
+				() -> adapter.toJson(new SimpleTimeZone(-5 * 3600000, "America/New_York")));
+
+		// nor does it write a zone whose ID doesn't carry its rules
+		final var withRules = new SimpleTimeZone(0, "UTC", Calendar.MARCH, -1, Calendar.SUNDAY, 3600000,
+				Calendar.OCTOBER, -1, Calendar.SUNDAY, 3600000);
+		assertEquals("SimpleTimeZone UTC has rules its ID doesn't carry; write it as TimeZone instead",
+				assertThrows(IllegalArgumentException.class, () -> adapter.toJson(withRules)).getMessage());
+		assertThrows(IllegalArgumentException.class, () -> adapter.toJson(new SimpleTimeZone(3600000, "UTC")));
 	}
 
 	@Test
@@ -1032,10 +1051,29 @@ public class IuJsonAdapterTest {
 
 		final var id = ZoneId.systemDefault();
 		final var text = IuJson.string(id.toString());
-		final var time = LocalDateTime.now().atZone(id);
-		final var value = new SimpleTimeZone(time.getOffset().getTotalSeconds() * 1000, id.getId());
+		final var value = TimeZone.getTimeZone(id);
 		assertEquals(text, adapter.toJson(value));
 		assertEquals(value, adapter.fromJson(text));
+
+		// a fixed-offset SimpleTimeZone writes its ID too
+		assertEquals(IuJson.string("UTC"), adapter.toJson(new SimpleTimeZone(0, "UTC")));
+	}
+
+	@Test
+	public void testTimeZoneKeepsDaylightRules() {
+		final var adapter = IuJsonAdapter.of(TimeZone.class);
+		for (final var id : new String[] { "America/Indiana/Indianapolis", "America/New_York" }) {
+			final var text = IuJson.string(id);
+			final var read = adapter.fromJson(text);
+			assertEquals(id, read.getID());
+			assertTrue(read.useDaylightTime());
+			final var january = Instant.parse("2026-01-15T12:00:00Z").toEpochMilli();
+			final var july = Instant.parse("2026-07-15T12:00:00Z").toEpochMilli();
+			assertEquals(-5 * 3600000, read.getOffset(january));
+			assertEquals(-4 * 3600000, read.getOffset(july));
+			assertTrue(read.hasSameRules(TimeZone.getTimeZone(id)));
+			assertEquals(text, adapter.toJson(read));
+		}
 	}
 
 	@Test

@@ -218,8 +218,9 @@ public class JwkBuilder extends KeyReferenceBuilder<JwkBuilder> implements Build
 					.withParam("e", rsa.getPublicExponent());
 		} else if (key instanceof ECPublicKey) {
 			final var w = ((ECPublicKey) key).getW();
-			return withParam("x", w.getAffineX()) //
-					.withParam("y", w.getAffineY());
+			final var length = Jws.componentLength(type());
+			return withParam("x", fixedLength(w.getAffineX(), length)) //
+					.withParam("y", fixedLength(w.getAffineY(), length));
 		} else if (key instanceof XECPublicKey) {
 			final var xec = (XECPublicKey) key;
 			final var spec = (NamedParameterSpec) xec.getParams();
@@ -270,7 +271,7 @@ public class JwkBuilder extends KeyReferenceBuilder<JwkBuilder> implements Build
 			}
 			return this;
 		} else if (key instanceof ECPrivateKey)
-			return withParam("d", ((ECPrivateKey) key).getS());
+			return withParam("d", fixedLength(((ECPrivateKey) key).getS(), Jws.componentLength(type())));
 		else if (key instanceof XECPrivateKey)
 			return withParam("d", ((XECPrivateKey) key).getScalar().get());
 		else
@@ -298,6 +299,31 @@ public class JwkBuilder extends KeyReferenceBuilder<JwkBuilder> implements Build
 	@Override
 	public Jwk build() {
 		return new Jwk(values());
+	}
+
+	/**
+	 * Encodes an unsigned integer as a fixed-length big-endian octet sequence.
+	 *
+	 * <p>
+	 * EC coordinates and private keys are the full size of the curve, leading
+	 * zero octets included.
+	 * </p>
+	 *
+	 * @param value  non-negative value that fits in length octets
+	 * @param length encoded length, in octets
+	 * @return value, left-padded with zero octets to length
+	 * @see <a href=
+	 *      "https://datatracker.ietf.org/doc/html/rfc7518#section-6.2.1.2">RFC-7518
+	 *      JWA Section 6.2.1.2</a>
+	 * @see <a href=
+	 *      "https://datatracker.ietf.org/doc/html/rfc7518#section-6.2.2.1">RFC-7518
+	 *      JWA Section 6.2.2.1</a>
+	 */
+	static byte[] fixedLength(BigInteger value, int length) {
+		final var unsigned = UnsignedBigInteger.bigInt(value);
+		final var fixed = new byte[length];
+		System.arraycopy(unsigned, 0, fixed, length - unsigned.length, unsigned.length);
+		return fixed;
 	}
 
 	private void type(Key key) {

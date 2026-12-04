@@ -34,6 +34,7 @@ package iu.validation;
 import java.beans.Introspector;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -53,11 +54,20 @@ import edu.iu.IuObject;
  * The constrained bean properties of one type.
  *
  * <p>
- * Properties are discovered the same way {@code edu.iu.client.IuJsonAdapter}
- * discovers them for JSON binding: {@link Introspector} at every level of the
- * type hierarchy, super-interfaces included, since {@link Introspector} walks
- * superclasses but not super-interfaces. Keeping the two in step is what lets a
- * generated schema describe exactly the properties that are validated.
+ * Properties are the members JSON-B reads under its default visibility, found
+ * at every level of the type hierarchy, super-interfaces included: the public
+ * getters {@link Introspector} reports, the components of a record, and public
+ * instance fields that are not {@code transient}. A getter or record accessor
+ * is read in preference to a public field of the same name. The backing field
+ * of a property contributes constraints whatever its visibility, but is read
+ * only if it is public. Binding annotations such as {@code @JsonbTransient}
+ * are not consulted, since this module does not depend on JSON-B.
+ * </p>
+ *
+ * <p>
+ * Values are read through public members without suppressing access checks, so
+ * a validated type must be public and in a package its module exports (or
+ * opens) to {@code iu.util.validation}, just as for its getters.
  * </p>
  *
  * <p>
@@ -111,6 +121,11 @@ final class BeanModel {
 			if (!visited.add(next))
 				continue;
 
+			// a record reads each component by its accessor, which isn't a getter
+			if (next.isRecord())
+				for (final var component : next.getRecordComponents())
+					collectors.computeIfAbsent(component.getName(), ConstraintCollector::new).merge(next, component);
+
 			for (final var descriptor : IuException.unchecked(() -> Introspector.getBeanInfo(next))
 					.getPropertyDescriptors()) {
 				final var read = descriptor.getReadMethod();
@@ -118,6 +133,18 @@ final class BeanModel {
 					continue;
 
 				collectors.computeIfAbsent(descriptor.getName(), ConstraintCollector::new).merge(next, descriptor);
+			}
+
+			// public instance fields are properties too, read directly where no getter
+			// declares the same name
+			for (final var field : next.getDeclaredFields()) {
+				final var modifiers = field.getModifiers();
+				if (!Modifier.isPublic(modifiers) //
+						|| Modifier.isStatic(modifiers) //
+						|| Modifier.isTransient(modifiers))
+					continue;
+
+				collectors.computeIfAbsent(field.getName(), ConstraintCollector::new).merge(field);
 			}
 
 			for (final var implemented : next.getInterfaces())

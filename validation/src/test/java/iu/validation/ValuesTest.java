@@ -33,6 +33,7 @@ package iu.validation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -145,6 +146,9 @@ public class ValuesTest {
 		// to the decimal 0.1 rather than to its exact binary expansion
 		assertEquals(0, Values.number(0.1d).compareTo(new BigDecimal("0.1")));
 		assertEquals(0, Values.number(0.5f).compareTo(new BigDecimal("0.5")));
+		// Float.toString, not widening to double: 0.1f is 0.1, not 0.10000000149011612
+		assertEquals(0, Values.number(0.1f).compareTo(new BigDecimal("0.1")));
+		assertEquals(0, Values.number(1.1f).compareTo(new BigDecimal("1.1")));
 	}
 
 	@Test
@@ -154,8 +158,47 @@ public class ValuesTest {
 	}
 
 	@Test
-	public void testNumberRejectsTextThatIsNotANumeral() {
-		assertThrows(NumberFormatException.class, () -> Values.number("not a number"));
+	public void testNumberIsNullForTextThatIsNotANumeral() {
+		assertNull(Values.number("not a number"));
+	}
+
+	@Test
+	public void testNumberIsNullForANonFiniteBinaryValue() {
+		assertNull(Values.number(Double.NaN));
+		assertNull(Values.number(Double.POSITIVE_INFINITY));
+		assertNull(Values.number(Double.NEGATIVE_INFINITY));
+		assertNull(Values.number(Float.NaN));
+		assertNull(Values.number(Float.POSITIVE_INFINITY));
+		assertNull(Values.number(Float.NEGATIVE_INFINITY));
+	}
+
+	@Test
+	public void testCompareOrdersAFiniteValue() {
+		assertEquals(-1, Values.compare(1, BigDecimal.TEN));
+		assertEquals(0, Values.compare(10L, BigDecimal.TEN));
+		assertEquals(1, Values.compare("10.5", BigDecimal.TEN));
+		assertEquals(1, Values.compare(10.5d, BigDecimal.TEN));
+	}
+
+	@Test
+	public void testCompareOrdersAnInfinityBeyondEveryBound() {
+		final var huge = new BigDecimal("1E2147483647");
+		assertEquals(1, Values.compare(Double.POSITIVE_INFINITY, huge));
+		assertEquals(1, Values.compare(Float.POSITIVE_INFINITY, huge));
+		assertEquals(-1, Values.compare(Double.NEGATIVE_INFINITY, huge.negate()));
+		assertEquals(-1, Values.compare(Float.NEGATIVE_INFINITY, huge.negate()));
+	}
+
+	@Test
+	public void testCompareIsUnorderedForNaNAndForTextThatIsNotANumeral() {
+		assertNull(Values.compare(Double.NaN, BigDecimal.ZERO));
+		assertNull(Values.compare(Float.NaN, BigDecimal.ZERO));
+		assertNull(Values.compare("not a number", BigDecimal.ZERO));
+	}
+
+	@Test
+	public void testCompareRejectsANonNumber() {
+		assertThrows(UnsupportedOperationException.class, () -> Values.compare(List.of(), BigDecimal.ZERO));
 	}
 
 	@Test

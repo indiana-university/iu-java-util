@@ -45,6 +45,7 @@ import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
+import edu.iu.IdGenerator;
 import edu.iu.IuIterable;
 import edu.iu.IuText;
 import edu.iu.crypt.WebKey;
@@ -88,9 +89,15 @@ public class OidcIssuerTest {
 		return new OidcIssuer(() -> configuration(ISSUER, jwks), () -> claimsSource);
 	}
 
-	/** Answers a key declaring one algorithm. */
+	/** Answers a key declaring one algorithm, named as every issuer key must be. */
 	private static WebKey key(Algorithm algorithm) {
+		return key(IdGenerator.generateId(), algorithm);
+	}
+
+	/** Answers a key declaring one key ID and one algorithm. */
+	private static WebKey key(String keyId, Algorithm algorithm) {
 		final var jwk = mock(WebKey.class);
+		when(jwk.getKeyId()).thenReturn(keyId);
 		when(jwk.getAlgorithm()).thenReturn(algorithm);
 		return jwk;
 	}
@@ -178,6 +185,84 @@ public class OidcIssuerTest {
 	void testNoKeysMeansNothingCanSign() {
 		assertEquals("No issuer signing key",
 				assertThrows(IllegalStateException.class, () -> issuer(null).issuerKey()).getMessage());
+	}
+
+	@Test
+	void testAVerificationKeyIsSelectedByKeyId() {
+		// the key that signed something before a rotation is no longer first, but is
+		// still configured, so it is still what verifies it
+		final var current = key("current", Algorithm.ES256);
+		final var previous = key("previous", Algorithm.ES384);
+		final var issuer = issuer(Arrays.asList(null, current, previous));
+
+		assertSame(previous, issuer.verificationKey("previous", Algorithm.ES384));
+		assertSame(current, issuer.verificationKey("current", Algorithm.ES256));
+
+		assertEquals("No issuer signing key retired", assertThrows(IllegalStateException.class,
+				() -> issuer.verificationKey("retired", Algorithm.ES256)).getMessage());
+		assertEquals("No issuer signing key retired", assertThrows(IllegalStateException.class,
+				() -> issuer(null).verificationKey("retired", Algorithm.ES256)).getMessage());
+	}
+
+	@Test
+	void testNamingNoKeyNeverFallsBackToTheDefault() {
+		// every key this provider signs with is named, so a signature naming none was
+		// not made by any of them
+		final var issuer = issuer(List.of(key(Algorithm.ES256)));
+		assertEquals("Missing kid", assertThrows(NullPointerException.class,
+				() -> issuer.verificationKey(null, Algorithm.ES256)).getMessage());
+	}
+
+	@Test
+	void testAVerificationKeyMustSignWithTheDeclaredAlgorithm() {
+		// the kid alone is not enough: a header declaring an algorithm its named key
+		// doesn't sign with names a key that can't have made the signature
+		final var issuer = issuer(List.of(key("signing", Algorithm.ES256)));
+		assertEquals("No issuer signing key signing", assertThrows(IllegalStateException.class,
+				() -> issuer.verificationKey("signing", Algorithm.ES384)).getMessage());
+		assertEquals("No issuer signing key signing", assertThrows(IllegalStateException.class,
+				() -> issuer.verificationKey("signing", null)).getMessage());
+	}
+
+	@Test
+	void testAnEncryptionKeyIsNeverAVerificationKey() {
+		// kids are unique across signing and encryption keys alike, so a header can
+		// name an encryption key; it is still not one this provider signs with
+		final var issuer = issuer(List.of(key("signing", Algorithm.ES256), key("encryption", Algorithm.RSA_OAEP)));
+		assertEquals("No issuer signing key encryption", assertThrows(IllegalStateException.class,
+				() -> issuer.verificationKey("encryption", Algorithm.RSA_OAEP)).getMessage());
+	}
+
+	@Test
+	void testAKeyWithNoAlgorithmIsNeverAVerificationKey() {
+		final var issuer = issuer(List.of(key("unsigned", null)));
+		assertEquals("No issuer signing key unsigned", assertThrows(IllegalStateException.class,
+				() -> issuer.verificationKey("unsigned", Algorithm.ES256)).getMessage());
+	}
+
+	@Test
+	void testEveryKeyMustBeNamed() {
+		// a null entry is passed over, but still counts toward the position named
+		final var issuer = issuer(Arrays.asList(null, key(Algorithm.ES256), key(null, Algorithm.ES256)));
+		assertEquals("Issuer key 2 has no kid",
+				assertThrows(IllegalStateException.class, issuer::issuerKey).getMessage());
+		assertEquals("Issuer key 2 has no kid", assertThrows(IllegalStateException.class,
+				() -> issuer.verificationKey("anything", Algorithm.ES256)).getMessage());
+		assertEquals("Issuer key 2 has no kid",
+				assertThrows(IllegalStateException.class, issuer::publishedJwks).getMessage());
+	}
+
+	@Test
+	void testNoTwoKeysShareAKeyId() {
+		// signing and encryption keys alike, since a header names a key by kid alone
+		final var issuer = issuer(List.of(key("shared", Algorithm.ES256), key("other", Algorithm.ES384),
+				key("shared", Algorithm.RSA_OAEP)));
+		assertEquals("Issuer key 2 repeats kid shared",
+				assertThrows(IllegalStateException.class, issuer::issuerKey).getMessage());
+		assertEquals("Issuer key 2 repeats kid shared", assertThrows(IllegalStateException.class,
+				() -> issuer.verificationKey("shared", Algorithm.ES256)).getMessage());
+		assertEquals("Issuer key 2 repeats kid shared",
+				assertThrows(IllegalStateException.class, issuer::publishedJwks).getMessage());
 	}
 
 	@Test

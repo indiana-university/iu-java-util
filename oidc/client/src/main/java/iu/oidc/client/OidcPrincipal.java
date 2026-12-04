@@ -34,7 +34,9 @@ package iu.oidc.client;
 import java.io.IOException;
 import java.net.URI;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Supplier;
 import java.util.logging.Logger;
 
@@ -165,13 +167,24 @@ public class OidcPrincipal implements IuOidcPrincipal {
 
 	@Override
 	public boolean hasScope(Iterable<String> scopes) {
+		// null, like an empty request, asks for nothing and so is granted nothing
+		if (scopes == null)
+			return false;
+
+		// RFC 6749 §3.3 delimits by space; tolerate runs of whitespace and never let
+		// an empty token produced by leading or doubled delimiters match anything
+		final Set<String> granted = new HashSet<>();
+		if (this.scope != null)
+			for (final var claimedScope : this.scope.split("\\s+"))
+				if (!claimedScope.isEmpty())
+					granted.add(claimedScope);
+
 		for (final var scope : scopes) {
-			if (this.scope != null)
-				for (final var claimedScope : this.scope.split(" "))
-					if (claimedScope.equals(scope)) {
-						LOG.info(() -> "scope-allow:" + scope + "; " + getName());
-						return true;
-					}
+			// granted holds no blank token, so a null or blank name never matches
+			if (granted.contains(scope)) {
+				LOG.info(() -> "scope-allow:" + scope + "; " + getName());
+				return true;
+			}
 
 			LOG.info(() -> "scope-deny:" + scope + "; " + getName());
 		}
@@ -181,6 +194,9 @@ public class OidcPrincipal implements IuOidcPrincipal {
 
 	@Override
 	public boolean hasRole(Iterable<String> roles) {
+		if (roles == null)
+			return false;
+
 		final var configuredRoles = config.getClient().getRoles();
 
 		final Iterable<String> claimedRoles;
@@ -191,6 +207,12 @@ public class OidcPrincipal implements IuOidcPrincipal {
 			claimedRoles = IuIterable.iter(rolesClaim);
 
 		for (final var role : roles) {
+			// a null role names nothing to grant: denied, never dereferenced
+			if (role == null) {
+				LOG.info(() -> "role-deny:null; " + getName());
+				continue;
+			}
+
 			var configured = false;
 			if (configuredRoles != null)
 				for (final var configuredRole : configuredRoles)
@@ -204,8 +226,9 @@ public class OidcPrincipal implements IuOidcPrincipal {
 				continue;
 			}
 
+			// a null entry in the roles claim matches nothing
 			for (final var claimedRole : claimedRoles)
-				if (claimedRole.equalsIgnoreCase(role)) {
+				if (role.equalsIgnoreCase(claimedRole)) {
 					LOG.info(() -> "role-allow:" + role + "; " + getName());
 					return true;
 				}

@@ -39,6 +39,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -53,6 +54,8 @@ import edu.iu.dao.IuSqlBuilder;
 import edu.iu.dao.SqlQuery;
 import edu.iu.dao.SqlStatement;
 import edu.iu.dao.TableDefinition;
+import jakarta.persistence.EntityNotFoundException;
+import jakarta.persistence.NonUniqueResultException;
 import jakarta.transaction.Status;
 import jakarta.transaction.Synchronization;
 import jakarta.transaction.TransactionManager;
@@ -74,11 +77,17 @@ import jakarta.transaction.TransactionSynchronizationRegistry;
  * <dd>The read is delegated, so it is answered by the transaction's own cache
  * or by the database — never by this one. A transaction sees its own writes and
  * a consistent view of everything else, and a value published by some other
- * caller could honor neither.</dd>
+ * caller could honor neither. Any status other than
+ * {@link Status#STATUS_NO_TRANSACTION} counts, so a transaction marked
+ * rollback-only, or one completing, is still not answered from here.</dd>
  * <dt>outside a transaction</dt>
  * <dd>The read is answered by this cache, which resolves a miss on a pooled
  * thread. That thread is in no transaction, so the delegate reads through to
  * the database and its own cache stays out of the way.</dd>
+ * <dt>observed</dt>
+ * <dd>A read made with {@code observe} set, which is how a read that a write
+ * will be based on asks for the row as stored now, is delegated as a
+ * transactional read is, and contributes its value the same way.</dd>
  * </dl>
  *
  * <p>
@@ -88,6 +97,27 @@ import jakarta.transaction.TransactionSynchronizationRegistry;
  * no additional query.
  * </p>
  *
+ * <h2>How a load is keyed</h2>
+ *
+ * <p>
+ * A write names the row it wrote by the entity's mapped primary-key values,
+ * prepared for SQL binding. A load is keyed the same way, regardless of how the
+ * caller spelled its parameters: each parameter is resolved as a property or
+ * column name, converted to the member's type and prepared exactly as a write
+ * prepares it, so a load by an {@code Integer} for a {@code long} key, by a
+ * column name, or by a {@link java.net.URI}'s text is invalidated by a write to
+ * that row. Parameters that do not name exactly the primary key, or whose value
+ * cannot be brought to that form, are cached as a generated query instead, and
+ * every write of the type discards those.
+ * </p>
+ *
+ * <p>
+ * A load that finds no row is cached too, as an empty result, and answered with
+ * {@link EntityNotFoundException}. Absence is an answer rather than a failure,
+ * so it is neither retried as an outage nor served stale behind one; a write
+ * that creates the row republishes it under the same key.
+ * </p>
+ *
  * <h2>Why everything waits for the commit</h2>
  *
  * <p>
@@ -95,6 +125,21 @@ import jakarta.transaction.TransactionSynchronizationRegistry;
  * {@link Synchronization#afterCompletion(int)}, only on
  * {@link Status#STATUS_COMMITTED}. Publishing either one earlier would be wrong
  * in a different way.
+ * </p>
+ *
+ * <p>
+ * Only an {@link Status#STATUS_ACTIVE active} transaction buffers. In any other
+ * transactional status — marked rollback-only, or already completing — an
+ * injection is dropped, since what it carries may never be committed, and an
+ * invalidation is raised at once, since discarding an entry is never wrong:
+ * the worst it costs is one more read.
+ * </p>
+ *
+ * <p>
+ * A write that fails also discards what it was about, at once and whether or
+ * not a transaction is active. A delete or update that found no row is the
+ * usual reason, and the entry that led the caller to attempt it is exactly the
+ * one that should not be served again.
  * </p>
  *
  * <p>
@@ -122,7 +167,12 @@ import jakarta.transaction.TransactionSynchronizationRegistry;
  *
  * <p>
  * A write republishing the row it just wrote wants the opposite order, so it
- * takes its mark <em>after</em> raising its own invalidation.
+ * takes its mark <em>after</em> raising its own invalidation. Inside an active
+ * transaction that invalidation is not raised until commit, so the
+ * republication's mark is taken at commit too, after every buffered
+ * invalidation has been raised. A mark taken at the write would predate the
+ * reads other threads make while the transaction is open, and a row one of them
+ * cached as it stood before the write would then outrank the republication.
  * </p>
  *
  * <h2>What a read publishes</h2>
@@ -215,8 +265,9 @@ final class CachedDao implements IuDao {
 	 *
 	 * <p>
 	 * Ordered: invalidations are raised before injections, so a row republished by
-	 * a write is not discarded by that same write's invalidation. Each injection
-	 * carries the mark taken before the read that produced it.
+	 * a write is not discarded by that same write's invalidation. An injection of a
+	 * read carries the mark taken before the read; a write's republication takes
+	 * its mark when it runs, after the invalidations.
 	 * </p>
 	 */
 	private static final class Pending {
@@ -226,6 +277,7 @@ final class CachedDao implements IuDao {
 
 	private final IuDao delegate;
 	private final IuSqlBuilder sqlBuilder;
+	private final BiFunction<Class<?>, Map<String, ?>, Map<String, Object>> loadKey;
 	private final TransactionManager transactionManager;
 	private final TransactionSynchronizationRegistry transactionSynchronizationRegistry;
 	private final Supplier<IuRefreshableCacheConfiguration> config;
@@ -238,6 +290,12 @@ final class CachedDao implements IuDao {
 	 * @param sqlBuilder                         builder the delegate generates
 	 *                                           statements with, used here to read
 	 *                                           an entity's mapped primary key
+	 * @param loadKey                            brings key parameters to the
+	 *                                           canonical form a load is cached
+	 *                                           under, answering null when they do
+	 *                                           not name exactly the primary key;
+	 *                                           see
+	 *                                           {@link IuSqlBuilderImpl#canonicalKey(Class, Map)}
 	 * @param transactionManager                 transaction manager, for detecting
 	 *                                           an active transaction
 	 * @param transactionSynchronizationRegistry transaction resource registry, for
@@ -246,11 +304,12 @@ final class CachedDao implements IuDao {
 	 *                                           effect; no configuration or a null
 	 *                                           refresh TTL leaves this layer inert
 	 */
-	CachedDao(IuDao delegate, IuSqlBuilder sqlBuilder, TransactionManager transactionManager,
-			TransactionSynchronizationRegistry transactionSynchronizationRegistry,
+	CachedDao(IuDao delegate, IuSqlBuilder sqlBuilder, BiFunction<Class<?>, Map<String, ?>, Map<String, Object>> loadKey,
+			TransactionManager transactionManager, TransactionSynchronizationRegistry transactionSynchronizationRegistry,
 			Supplier<IuRefreshableCacheConfiguration> config) {
 		this.delegate = Objects.requireNonNull(delegate, "delegate");
 		this.sqlBuilder = Objects.requireNonNull(sqlBuilder, "sqlBuilder");
+		this.loadKey = Objects.requireNonNull(loadKey, "loadKey");
 		this.transactionManager = Objects.requireNonNull(transactionManager, "transactionManager");
 		this.transactionSynchronizationRegistry = Objects.requireNonNull(transactionSynchronizationRegistry,
 				"transactionSynchronizationRegistry");
@@ -283,14 +342,25 @@ final class CachedDao implements IuDao {
 	/**
 	 * Resolves a cache miss, on a pooled thread and therefore in no transaction.
 	 *
+	 * <p>
+	 * A load that finds no row resolves to an empty list rather than failing: the
+	 * absence is a successful answer, and treating it as a failed refresh would
+	 * keep serving the row it replaced.
+	 * </p>
+	 *
 	 * @param key cache key
-	 * @return single-element list for a load or an exists probe; matching rows for
-	 *         a search or query
+	 * @return single-element list for a load that found its row or an exists
+	 *         probe; empty for a load that found none; matching rows for a search
+	 *         or query
 	 * @throws Exception if the read fails
 	 */
 	private List<?> resolve(DaoKey key) throws Exception {
 		if (key.isLoad())
-			return Collections.singletonList(delegate.loadBean(key.type(), key.parameters()));
+			try {
+				return Collections.singletonList(delegate.loadBean(key.type(), key.parameters()));
+			} catch (EntityNotFoundException e) {
+				return Collections.emptyList();
+			}
 		else if (key.isQuery())
 			if (key.where() != null)
 				if (key.order() != null)
@@ -367,13 +437,15 @@ final class CachedDao implements IuDao {
 	 * <p>
 	 * Returns null when the entity declares no key, or when any key value is
 	 * absent: a row read without its own identity cannot be published as a load of
-	 * it. A value that cannot be read at all is treated the same way rather than
+	 * it. A value that cannot be read at all, or that cannot be brought to the
+	 * canonical form a load is keyed by, is treated the same way rather than
 	 * failing the read that carried it.
 	 * </p>
 	 *
 	 * @param entity entity instance
 	 * @param type   entity type
-	 * @return key parameters, or null when the key is not fully resolved
+	 * @return canonical key parameters, as a load of the row is keyed by; null when
+	 *         the key is not fully resolved
 	 */
 	private Map<String, Object> primaryKeyParameters(Object entity, Class<?> type) {
 		try {
@@ -385,7 +457,7 @@ final class CachedDao implements IuDao {
 				parameters.put(property, value);
 			}
 
-			return parameters.isEmpty() ? null : parameters;
+			return parameters.isEmpty() ? null : loadKey.apply(type, parameters);
 		} catch (RuntimeException e) {
 			LOG.log(Level.FINE, e, () -> "Unable to read the mapped key of " + type.getName() + "; not published");
 			return null;
@@ -393,12 +465,28 @@ final class CachedDao implements IuDao {
 	}
 
 	/**
-	 * Determines whether a transaction is active on the calling thread.
+	 * Reads the transaction status of the calling thread.
 	 *
-	 * @return true if a transaction is active
+	 * @return transaction status
+	 */
+	private int status() {
+		return IuException.unchecked(transactionManager::getStatus);
+	}
+
+	/**
+	 * Determines whether the calling thread is in a transaction, in any status.
+	 *
+	 * <p>
+	 * A transaction marked rollback-only, or one completing, is still a
+	 * transaction: its reads must not be answered by a cache that could not honor
+	 * its own writes, and what it reads must not be published before its outcome
+	 * is known.
+	 * </p>
+	 *
+	 * @return true unless no transaction is associated with the thread
 	 */
 	private boolean transactional() {
-		return IuException.unchecked(() -> transactionManager.getStatus() == Status.STATUS_ACTIVE);
+		return status() != Status.STATUS_NO_TRANSACTION;
 	}
 
 	/**
@@ -448,6 +536,13 @@ final class CachedDao implements IuDao {
 	/**
 	 * Raises an invalidation, at commit when a transaction is active.
 	 *
+	 * <p>
+	 * Raised at once in any other status: outside a transaction there is nothing
+	 * to wait for, and a transaction that is not active can no longer be counted
+	 * on to deliver its commit, while discarding an entry early costs no more than
+	 * a read.
+	 * </p>
+	 *
 	 * @param hint invalidation to raise
 	 */
 	private void invalidate(IuRefreshableCacheHint<DaoKey, List<?>> hint) {
@@ -456,7 +551,7 @@ final class CachedDao implements IuDao {
 			// synchronization on the caller's transaction to do nothing at commit
 			return;
 
-		if (transactional())
+		if (status() == Status.STATUS_ACTIVE)
 			pending().invalidations.add(hint);
 		else
 			cache.invalidate(hint);
@@ -465,15 +560,22 @@ final class CachedDao implements IuDao {
 	/**
 	 * Publishes a value, at commit when a transaction is active.
 	 *
+	 * <p>
+	 * Dropped in a transaction that is not active: one marked rollback-only will
+	 * never commit what it read alongside its writes, and one already completing
+	 * can no longer buffer work for its commit.
+	 * </p>
+	 *
 	 * @param key   cache key
 	 * @param value value read
 	 * @param mark  sequence position taken before the read
 	 */
 	private void publish(DaoKey key, List<?> value, long mark) {
-		if (transactional())
-			pending().injections.add(() -> cache.publish(key, value, mark));
-		else
+		final var status = status();
+		if (status == Status.STATUS_NO_TRANSACTION)
 			cache.publish(key, value, mark);
+		else if (status == Status.STATUS_ACTIVE)
+			pending().injections.add(() -> cache.publish(key, value, mark));
 	}
 
 	/**
@@ -542,8 +644,10 @@ final class CachedDao implements IuDao {
 	 * <p>
 	 * Every search of that type is discarded: a write can add a row to a result, or
 	 * remove one from it, and the cache has no way to tell which searches the row
-	 * would have matched. Loads of other rows are left alone, since a write to one
-	 * row says nothing about any other.
+	 * would have matched. That includes a load whose parameters were not the
+	 * canonical primary key, which is cached as a query for exactly this reason.
+	 * Canonical loads of other rows are left alone, since a write to one row says
+	 * nothing about any other.
 	 * </p>
 	 *
 	 * @param type    entity type written
@@ -590,33 +694,149 @@ final class CachedDao implements IuDao {
 
 		final var loadKey = DaoKey.load(type, parameters);
 
-		// a republished row is not invalidated by the write that produced it, so the
-		// hint spares its key and the mark below is taken after the hint is raised
-		invalidate(writeHint(type, republish ? null : loadKey));
+		// a transaction that is not active drops what it would publish, so its write
+		// discards the row's load rather than sparing it for a republication that
+		// will never come
+		final var status = status();
+		final var republishing = republish //
+				&& (status == Status.STATUS_NO_TRANSACTION //
+						|| status == Status.STATUS_ACTIVE);
 
-		if (republish)
-			// copied now, not at commit: the caller still holds this bean and may go
-			// on modifying it after the write that published it
-			publish(loadKey, Collections.singletonList(DaoCopy.copyOf(bean)), cache.mark());
+		// a republished row is not invalidated by the write that produced it, so the
+		// hint spares its key and the mark is taken after the hint is raised
+		invalidate(writeHint(type, republishing ? null : loadKey));
+
+		if (!republishing)
+			return;
+
+		// copied now, not at commit: the caller still holds this bean and may go on
+		// modifying it after the write that published it
+		final var value = Collections.singletonList(DaoCopy.copyOf(bean));
+		if (status == Status.STATUS_ACTIVE)
+			// the invalidation above is only buffered, so a mark taken now would
+			// predate it, and every read a concurrent reader makes before the commit;
+			// such a read can cache the row as it stood before this write, and would
+			// then outrank the republication. Marked at commit instead, after the
+			// buffered invalidations are raised, as it would be outside a transaction.
+			pending().injections.add(() -> cache.publish(loadKey, value, cache.mark()));
+		else
+			cache.publish(loadKey, value, cache.mark());
+	}
+
+	/**
+	 * Discards what a failed write was about, at once.
+	 *
+	 * <p>
+	 * Not buffered for a commit, even inside an active transaction: a write that
+	 * failed changed nothing to wait for, and the entry that led the caller to
+	 * attempt it, typically a row that has since been deleted, is the one that
+	 * should not be served again, whatever becomes of the transaction.
+	 * </p>
+	 *
+	 * @param bean entity the write was attempted with
+	 */
+	private void failed(Object bean) {
+		if (!caching())
+			return;
+
+		final var type = entityType(bean);
+		final var parameters = primaryKeyParameters(bean, type);
+		cache.invalidate(parameters == null //
+				? clearType(type)
+				: writeHint(type, DaoKey.load(type, parameters)));
+	}
+
+	/**
+	 * Runs a write through the delegate, then applies what it implies for the
+	 * cache.
+	 *
+	 * @param write     delegated write
+	 * @param bean      entity written
+	 * @param republish whether a successful write leaves the entity's own state as
+	 *                  the state now stored
+	 */
+	private void write(Runnable write, Object bean, boolean republish) {
+		try {
+			write.run();
+		} catch (RuntimeException e) {
+			failed(bean);
+			throw e;
+		}
+		wrote(bean, republish);
+	}
+
+	/**
+	 * Takes the single row a load answers with.
+	 *
+	 * @param rows rows the load resolved to
+	 * @return the row
+	 * @throws EntityNotFoundException  if the load found no row
+	 * @throws NonUniqueResultException if it found more than one
+	 */
+	private static Object single(List<?> rows) {
+		if (rows.isEmpty())
+			throw new EntityNotFoundException("No row found");
+		if (rows.size() > 1)
+			throw new NonUniqueResultException("Expected one row, found " + rows.size());
+		return rows.get(0);
 	}
 
 	@Override
 	public <B> B loadBean(Class<B> beanClass, Map<String, ?> idParams) {
-		if (!caching())
-			return delegate.loadBean(beanClass, idParams);
+		return loadBean(beanClass, idParams, false);
+	}
 
-		final var key = DaoKey.load(beanClass, Objects.requireNonNull(idParams, "idParams"));
-		if (!transactional())
+	/**
+	 * {@inheritDoc}
+	 *
+	 * <p>
+	 * The read is keyed as described under <em>How a load is keyed</em> above, and
+	 * delegated with the canonical parameters when there are any, so the value
+	 * cached is what a read with that key produces.
+	 * </p>
+	 */
+	@Override
+	public <B> B loadBean(Class<B> beanClass, Map<String, ?> idParams, boolean observe) {
+		if (!caching())
+			return delegate.loadBean(beanClass, idParams, observe);
+
+		Objects.requireNonNull(idParams, "idParams");
+		final var canonical = loadKey.apply(beanClass, idParams);
+		final DaoKey key;
+		final Map<String, ?> parameters;
+		if (canonical == null) {
+			key = DaoKey.query(beanClass, idParams);
+			parameters = idParams;
+		} else {
+			key = DaoKey.load(beanClass, canonical);
+			parameters = canonical;
+		}
+
+		if (!observe && !transactional())
 			// copied on the way out: the cache answers every reader with the one
 			// instance it holds, and the caller is free to modify what it is given
-			return beanClass.cast(DaoCopy.copyOf(IuException.unchecked(() -> cache.apply(key)).get(0)));
+			return beanClass.cast(DaoCopy.copyOf(single(IuException.unchecked(() -> cache.apply(key)))));
 
 		final var mark = cache.mark();
-		final var bean = delegate.loadBean(beanClass, idParams);
+		final B bean;
+		try {
+			bean = delegate.loadBean(beanClass, parameters, observe);
+		} catch (EntityNotFoundException e) {
+			publishRead(key, Collections.emptyList(), mark);
+			throw e;
+		}
 		publishRead(key, Collections.singletonList(bean), mark);
 		return bean;
 	}
 
+	/**
+	 * {@inheritDoc}
+	 *
+	 * <p>
+	 * An observed search is delegated, as a transactional one is, and contributes
+	 * what it read to the cache the same way.
+	 * </p>
+	 */
 	@Override
 	public <B> List<B> searchBeans(Class<B> beanClass, Map<String, ?> idParams, boolean observe, int maxResults) {
 		if (!caching())
@@ -627,7 +847,7 @@ final class CachedDao implements IuDao {
 			throw new IllegalArgumentException("maxResults must not be negative");
 
 		final var key = DaoKey.search(beanClass, Objects.requireNonNull(idParams, "idParams"), maxResults);
-		if (!transactional())
+		if (!observe && !transactional())
 			return castResults(DaoCopy.copyOf(beanClass, IuException.unchecked(() -> cache.apply(key))));
 
 		final var mark = cache.mark();
@@ -655,20 +875,17 @@ final class CachedDao implements IuDao {
 
 	@Override
 	public void updateBean(Object bean) {
-		delegate.updateBean(bean);
-		wrote(bean, true);
+		write(() -> delegate.updateBean(bean), bean, true);
 	}
 
 	@Override
 	public void saveBean(Object bean) {
-		delegate.saveBean(bean);
-		wrote(bean, true);
+		write(() -> delegate.saveBean(bean), bean, true);
 	}
 
 	@Override
 	public void deleteBean(Object bean) {
-		delegate.deleteBean(bean);
-		wrote(bean, false);
+		write(() -> delegate.deleteBean(bean), bean, false);
 	}
 
 	/**
@@ -685,22 +902,43 @@ final class CachedDao implements IuDao {
 		invalidate(IuRefreshableCacheHint.clearAll());
 	}
 
+	/**
+	 * Runs a bulk write through the delegate, then discards everything this cache
+	 * holds.
+	 *
+	 * <p>
+	 * A bulk write that fails may already have written some of its rows, and
+	 * {@link IuDao} leaves those written, so a failure discards everything at once,
+	 * on the same terms as {@link #failed(Object)}: not buffered for a commit,
+	 * whatever the transaction status.
+	 * </p>
+	 *
+	 * @param write delegated bulk write
+	 */
+	private void bulkWrite(Runnable write) {
+		try {
+			write.run();
+		} catch (RuntimeException e) {
+			// a no-op when the configuration in effect disables caching
+			cache.invalidate(IuRefreshableCacheHint.clearAll());
+			throw e;
+		}
+		invalidateEverything();
+	}
+
 	@Override
 	public void insertBeans(Iterable<?> beans) {
-		delegate.insertBeans(beans);
-		invalidateEverything();
+		bulkWrite(() -> delegate.insertBeans(beans));
 	}
 
 	@Override
 	public void updateBeans(Iterable<?> beans) {
-		delegate.updateBeans(beans);
-		invalidateEverything();
+		bulkWrite(() -> delegate.updateBeans(beans));
 	}
 
 	@Override
 	public void saveBeans(Iterable<?> beans) {
-		delegate.saveBeans(beans);
-		invalidateEverything();
+		bulkWrite(() -> delegate.saveBeans(beans));
 	}
 
 	@Override

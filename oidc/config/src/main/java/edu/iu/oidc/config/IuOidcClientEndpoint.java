@@ -69,6 +69,14 @@ public interface IuOidcClientEndpoint {
 	 * endpoint as public.
 	 * </p>
 	 *
+	 * <p>
+	 * A client is public or confidential, never both. One registering a record
+	 * that carries a key alongside one that carries none &mdash; on this endpoint
+	 * or on any other the client registers &mdash; is refused at both the
+	 * authorization and token endpoints, since the keyless record would accept a
+	 * request presenting no credential from a client registered to present one.
+	 * </p>
+	 *
 	 * @return authorization records, tried in order; {@code null} or empty to
 	 *         accept no credential at all
 	 */
@@ -99,8 +107,9 @@ public interface IuOidcClientEndpoint {
 	 * to, never the one being asked for, so holding a backdoor role is what lets a
 	 * principal act as someone else rather than something the target of
 	 * impersonation grants. {@code null} or empty denies the backdoor to every
-	 * principal; {@code ALL} opens it to anyone, the same as
-	 * {@link #getAccessRoles()}.
+	 * principal. Unlike {@link #getAccessRoles()}, the literal role {@code ALL}
+	 * is not a wildcard here: it is ignored, so a backdoor role is never open to
+	 * anyone and every holder must be named.
 	 * </p>
 	 *
 	 * <p>

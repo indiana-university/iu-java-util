@@ -68,7 +68,9 @@ public class OidcProviderMetadataTest {
 	 * Properties the wrapper answers for itself, so the delegation sweep below has
 	 * to skip them: the five derived endpoints, response and subject types, the
 	 * grant types, the two signing algorithm lists, the supported scopes and the
-	 * claims derived from them, and the one default the interface already supplies.
+	 * claims derived from them, the four request parameter flags naming what the
+	 * authorization endpoint never reads, and the one default the interface
+	 * already supplies.
 	 *
 	 * <p>
 	 * Each needs an assertion of its own, since the sweep no longer reaches it.
@@ -78,7 +80,8 @@ public class OidcProviderMetadataTest {
 			"getIssuer", "getAuthorizationEndpoint", "getTokenEndpoint", "getUserinfoEndpoint", "getJwksUri",
 			"getResponseTypesSupported", "getSubjectTypesSupported", "getGrantTypesSupported",
 			"getIdTokenSigningAlgValuesSupported", "getUserinfoSigningAlgValuesSupported",
-			"isRequestUriParameterSupported", "getScopesSupported", "getClaimsSupported",
+			"isClaimsParameterSupported", "isRequestParameterSupported", "isRequestUriParameterSupported",
+			"isRequireRequestUriRegistration", "getScopesSupported", "getClaimsSupported",
 			"getTokenEndpointAuthMethodsSupported", "getCodeChallengeMethodsSupported",
 			"isAuthorizationResponseIssParameterSupported");
 
@@ -187,6 +190,33 @@ public class OidcProviderMetadataTest {
 	@Test
 	void testNoKeysMeansNoSigningAlgorithms() {
 		assertIterableEquals(List.of(), metadata(ISSUER).getIdTokenSigningAlgValuesSupported());
+	}
+
+	@Test
+	void testRequestObjectsAreNeverAdvertised() {
+		// the authorization endpoint reads neither, so neither is advertised, even
+		// over a configuration claiming otherwise and the default of true an omitted
+		// request_uri_parameter_supported would otherwise read as
+		final var configured = issuedBy(ISSUER);
+		when(configured.isRequestParameterSupported()).thenReturn(true);
+		when(configured.isRequestUriParameterSupported()).thenReturn(true);
+
+		final var metadata = new OidcProviderMetadata(provider(configured, null), () -> claimsSource);
+		assertFalse(metadata.isRequestParameterSupported());
+		assertFalse(metadata.isRequestUriParameterSupported());
+	}
+
+	@Test
+	void testUnreadRequestParametersAreNeverAdvertised() {
+		// the authorization endpoint reads no claims parameter, and with request_uri
+		// unsupported there is nothing whose registration could be required
+		final var configured = issuedBy(ISSUER);
+		when(configured.isClaimsParameterSupported()).thenReturn(true);
+		when(configured.isRequireRequestUriRegistration()).thenReturn(true);
+
+		final var metadata = new OidcProviderMetadata(provider(configured, null), () -> claimsSource);
+		assertFalse(metadata.isClaimsParameterSupported());
+		assertFalse(metadata.isRequireRequestUriRegistration());
 	}
 
 	/**

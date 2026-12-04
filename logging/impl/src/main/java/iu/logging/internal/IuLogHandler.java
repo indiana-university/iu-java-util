@@ -63,6 +63,17 @@ public class IuLogHandler extends Handler implements AutoCloseable {
 	private static volatile int c = 0;
 
 	/**
+	 * Largest accepted {@code iu.logging.file.nLimit}.
+	 *
+	 * <p>
+	 * {@link LogFilePublisher#rotate()} visits every backup slot up to the limit on
+	 * each rotation, holding the cross-process file lock, so the limit must stay
+	 * small enough for that loop to finish promptly.
+	 * </p>
+	 */
+	static final int MAX_FILE_N_LIMIT = 1000;
+
+	/**
 	 * Key type for use with {@link IuLogHandler#filePublishers}.
 	 */
 	static class FilePublisherKey {
@@ -179,7 +190,9 @@ public class IuLogHandler extends Handler implements AutoCloseable {
 		// Reading them before any thread starts reports a bad value to whoever
 		// constructed the handler, instead of killing the file task on its first flush
 		fileMaxSize = IuRuntimeEnvironment.longBound("iu.logging.file.maxSize", 10485760L);
-		fileNLimit = IuRuntimeEnvironment.bound("iu.logging.file.nLimit", 10);
+		// and an nLimit above MAX_FILE_N_LIMIT is refused, since rotate() walks every
+		// slot up to it on each rotation
+		fileNLimit = IuRuntimeEnvironment.bound("iu.logging.file.nLimit", 10, MAX_FILE_N_LIMIT);
 
 		purge = new Thread(this::purgeTask, "iu-java-logging-purge/" + c);
 		purge.setDaemon(true);

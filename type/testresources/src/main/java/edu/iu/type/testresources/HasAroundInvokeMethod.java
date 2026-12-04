@@ -40,7 +40,7 @@ public class HasAroundInvokeMethod {
 	private void intercept() {
 	}
 
-	private void fail() {
+	void fail() {
 		throw new AssertionError("an @AroundInvoke method with an invalid signature must be rejected");
 	}
 

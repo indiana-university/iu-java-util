@@ -37,11 +37,12 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 
 import edu.iu.type.DefaultInterceptor;
 import edu.iu.type.IuAnnotatedElement;
@@ -71,10 +72,18 @@ import jakarta.interceptor.InvocationContext;
  * </ol>
  * <p>
  * Within an interceptor class, methods declared by superclasses run before
- * methods of subclasses, except where overridden. For a constructor,
+ * methods of subclasses, except where overridden (JLS §8.4.8.1, see
+ * {@link TypeUtils#isOverridden(Method, Class)}). For a constructor,
  * {@link AroundConstruct} applies to interceptor classes only; one declared by
- * the target class itself is ignored. {@link jakarta.annotation.PostConstruct}
- * and {@link jakarta.annotation.PreDestroy} callbacks are never intercepted.
+ * the target class itself is ignored.
+ * </p>
+ * <p>
+ * Only business methods are intercepted. Static and private methods, and
+ * {@link jakarta.annotation.PostConstruct} and
+ * {@link jakarta.annotation.PreDestroy} callbacks, are never intercepted.
+ * Lifecycle callback interceptor methods, i.e., {@code @PostConstruct} or
+ * {@code @PreDestroy} methods of an interceptor class that take an
+ * {@link InvocationContext}, are not supported, and fail resolution.
  * </p>
  */
 final class InterceptorChain {
@@ -90,6 +99,33 @@ final class InterceptorChain {
 
 	private record Snapshot(int version, List<Class<?>> interceptorClasses, List<Step> steps) {
 	}
+
+	/**
+	 * Creation of one interceptor instance for one target, claimed by a thread.
+	 */
+	private static final class Creation {
+		private final Thread thread;
+		private final CountDownLatch done = new CountDownLatch(1);
+		// written before done counts down, and read only after
+		private Throwable failure;
+
+		private Creation(Thread thread) {
+			this.thread = thread;
+		}
+	}
+
+	/**
+	 * Claimed creations, by target's interceptor instance map (identity) and
+	 * interceptor class. Guards itself and {@link #WAITING}; never held while
+	 * application code runs.
+	 */
+	private static final Map<Map<Class<?>, Object>, Map<Class<?>, Creation>> CREATING = new IdentityHashMap<>();
+
+	/**
+	 * Creation each waiting thread is waiting for, to detect circular
+	 * initialization across threads.
+	 */
+	private static final Map<Thread, Creation> WAITING = new HashMap<>();
 
 	private final Executable executable;
 	private final IuAnnotatedElement element;
@@ -130,7 +166,7 @@ final class InterceptorChain {
 	/**
 	 * Invokes a method through its interceptors.
 	 *
-	 * @param target     target instance, null for a static method
+	 * @param target     target instance; static methods are never intercepted
 	 * @param parameters method parameters
 	 * @param terminal   invokes the method itself
 	 * @return result
@@ -172,16 +208,129 @@ final class InterceptorChain {
 		return target;
 	}
 
-	private Map<Class<?>, Object> instances(Object target, Snapshot snapshot) {
-		final Map<Class<?>, Object> instances = target == null ? new HashMap<>() : InterceptorInstances.of(target);
+	private Map<Class<?>, Object> instances(Object target, Snapshot snapshot) throws InterruptedException {
+		final var instances = InterceptorInstances.of(target);
 		create(instances, snapshot);
 		return instances;
 	}
 
-	private void create(Map<Class<?>, Object> instances, Snapshot snapshot) {
+	/**
+	 * Creates the interceptor instances a chain needs that a target doesn't have
+	 * yet.
+	 *
+	 * <p>
+	 * Creation runs the interceptor's constructor and {@code @PostConstruct}
+	 * methods, so it must happen at most once per target and interceptor class:
+	 * an instance created and then discarded would have been initialized, but
+	 * never destroyed. The first call claims creation of each (target,
+	 * interceptor class) pair; concurrent first calls wait for it, then use the
+	 * instance it publishes, or fail with its cause. A failed creation is
+	 * unclaimed, so a later call may retry it.
+	 * </p>
+	 * <p>
+	 * No lock is held while the interceptor's constructor and
+	 * {@code @PostConstruct} methods run. They are application code, which may
+	 * call an intercepted method on the same or another target (e.g., through an
+	 * injected resource); that call creates the instances it needs, except one
+	 * this thread is already creating. Reaching such a pair, or waiting for a
+	 * thread that is itself (transitively) waiting for this one, is circular
+	 * initialization, which fails rather than recurring without bound or
+	 * deadlocking.
+	 * </p>
+	 *
+	 * @param instances interceptor instances of one target, by interceptor class;
+	 *                  shared by all callers on that target
+	 * @param snapshot  resolved chain
+	 * @throws InterruptedException if interrupted while waiting for another
+	 *                              thread to create an instance
+	 */
+	private void create(Map<Class<?>, Object> instances, Snapshot snapshot) throws InterruptedException {
 		for (final var interceptorClass : snapshot.interceptorClasses)
 			if (!instances.containsKey(interceptorClass))
-				instances.putIfAbsent(interceptorClass, InterceptorInstances.create(interceptorClass));
+				create(instances, interceptorClass);
+	}
+
+	/**
+	 * Creates one interceptor instance for a target, unless another call already
+	 * has.
+	 *
+	 * @param instances        interceptor instances of one target
+	 * @param interceptorClass interceptor class
+	 * @throws IllegalStateException if initialization is circular, or failed in
+	 *                               another thread
+	 * @throws InterruptedException  if interrupted while waiting for another
+	 *                               thread to create the instance
+	 */
+	private void create(Map<Class<?>, Object> instances, Class<?> interceptorClass) throws InterruptedException {
+		final var current = Thread.currentThread();
+		while (true) {
+			final Creation creation;
+			synchronized (CREATING) {
+				if (instances.containsKey(interceptorClass))
+					return;
+
+				final var claimed = CREATING.computeIfAbsent(instances, k -> new HashMap<>());
+				final var existing = claimed.get(interceptorClass);
+				if (existing == null) {
+					creation = new Creation(current);
+					claimed.put(interceptorClass, creation);
+				} else {
+					for (var c = existing; c != null; c = WAITING.get(c.thread))
+						if (c.thread == current)
+							throw new IllegalStateException("Circular interceptor initialization: "
+									+ interceptorClass.getName() + " for " + targetClass.getName());
+					WAITING.put(current, existing);
+					creation = existing;
+				}
+			}
+
+			if (creation.thread == current) {
+				final Object instance;
+				try {
+					instance = InterceptorInstances.create(interceptorClass);
+				} catch (Throwable e) {
+					finish(instances, interceptorClass, creation, null, e);
+					throw e;
+				}
+				finish(instances, interceptorClass, creation, instance, null);
+				return;
+			}
+
+			try {
+				creation.done.await();
+			} finally {
+				synchronized (CREATING) {
+					WAITING.remove(current);
+				}
+			}
+			if (creation.failure != null)
+				throw new IllegalStateException("Interceptor initialization failed in another thread: "
+						+ interceptorClass.getName() + " for " + targetClass.getName(), creation.failure);
+		}
+	}
+
+	/**
+	 * Publishes the outcome of a claimed creation, and wakes any callers waiting
+	 * for it.
+	 *
+	 * @param instances        interceptor instances of one target
+	 * @param interceptorClass interceptor class
+	 * @param creation         claimed creation
+	 * @param instance         initialized instance; null if creation failed
+	 * @param failure          creation failure; null if creation succeeded
+	 */
+	private static void finish(Map<Class<?>, Object> instances, Class<?> interceptorClass, Creation creation,
+			Object instance, Throwable failure) {
+		synchronized (CREATING) {
+			if (failure == null)
+				instances.put(interceptorClass, instance);
+			final var claimed = CREATING.get(instances);
+			claimed.remove(interceptorClass);
+			if (claimed.isEmpty())
+				CREATING.remove(instances);
+		}
+		creation.failure = failure;
+		creation.done.countDown();
 	}
 
 	private Snapshot snapshot() {
@@ -195,11 +344,16 @@ final class InterceptorChain {
 		final var version = DefaultInterceptors.version();
 		final List<Class<?>> interceptorClasses = new ArrayList<>();
 
-		// lifecycle callbacks are not business methods, and never run through
-		// @AroundInvoke
-		if (!construct //
-				&& (element.hasAnnotation(PostConstruct.class) || element.hasAnnotation(PreDestroy.class)))
-			return new Snapshot(version, List.of(), List.of());
+		// static and private methods, and lifecycle callbacks, are not business
+		// methods, and never run through @AroundInvoke
+		if (!construct) {
+			final var modifiers = executable.getModifiers();
+			if (Modifier.isStatic(modifiers) //
+					|| Modifier.isPrivate(modifiers) //
+					|| element.hasAnnotation(PostConstruct.class) //
+					|| element.hasAnnotation(PreDestroy.class))
+				return new Snapshot(version, List.of(), List.of());
+		}
 
 		final var isInterceptor = AnnotationBridge.isAnnotationPresent(Interceptor.class, targetClass)
 				|| AnnotationBridge.isAnnotationPresent(DefaultInterceptor.class, targetClass);
@@ -222,9 +376,11 @@ final class InterceptorChain {
 
 		final var annotationType = construct ? AroundConstruct.class : AroundInvoke.class;
 		final List<Step> steps = new ArrayList<>();
-		for (final var interceptorClass : interceptorClasses)
+		for (final var interceptorClass : interceptorClasses) {
+			validateLifecycleCallbacks(interceptorClass);
 			for (final var method : aroundMethods(interceptorClass, annotationType))
 				steps.add(new Step(interceptorClass, method));
+		}
 
 		// @AroundConstruct has no effect on a target class, per Jakarta Interceptors
 		if (!construct)
@@ -246,20 +402,19 @@ final class InterceptorChain {
 		for (var k = c; k != null && k != Object.class; k = k.getSuperclass())
 			hierarchy.addFirst(k);
 
-		final var classes = new ArrayList<>(hierarchy);
 		final List<Method> methods = new ArrayList<>();
-		for (var i = 0; i < classes.size(); i++) {
+		for (final var k : hierarchy) {
 			Method declared = null;
-			for (final var method : classes.get(i).getDeclaredMethods())
+			for (final var method : k.getDeclaredMethods())
 				if (!method.isSynthetic() && AnnotationBridge.isAnnotationPresent(annotationType, method)) {
 					if (declared != null)
 						throw new IllegalArgumentException(
-								"At most one @" + annotationType.getSimpleName() + " method per class: " + classes.get(i));
+								"At most one @" + annotationType.getSimpleName() + " method per class: " + k);
 					validate(method, annotationType);
 					declared = method;
 				}
 
-			if (declared != null && !isOverridden(declared, classes.subList(i + 1, classes.size()))) {
+			if (declared != null && !TypeUtils.isOverridden(declared, c)) {
 				declared.setAccessible(true);
 				methods.add(declared);
 			}
@@ -281,18 +436,32 @@ final class InterceptorChain {
 							+ method);
 	}
 
-	private static boolean isOverridden(Method method, List<Class<?>> subclasses) {
-		if (Modifier.isPrivate(method.getModifiers()))
-			return false;
-
-		// evaluates every declared method, so coverage doesn't depend on the order
-		// reflection happens to return them
-		var overridden = false;
-		for (final var subclass : subclasses)
-			for (final var declared : subclass.getDeclaredMethods())
-				overridden |= declared.getName().equals(method.getName())
-						&& Arrays.equals(declared.getParameterTypes(), method.getParameterTypes());
-		return overridden;
+	/**
+	 * Verifies that an interceptor class declares no lifecycle callback
+	 * interceptor methods.
+	 *
+	 * <p>
+	 * Jakarta Interceptors allows an interceptor class to intercept the target's
+	 * lifecycle with {@code @PostConstruct} or {@code @PreDestroy} methods of the
+	 * form {@code void name(InvocationContext)}. That isn't supported, so such an
+	 * interceptor is rejected when the chain is resolved, rather than failing
+	 * when its instance is released. A no-argument callback is the interceptor
+	 * instance's own lifecycle callback, and is allowed.
+	 * </p>
+	 *
+	 * @param interceptorClass interceptor class
+	 * @throws IllegalArgumentException if the class or a superclass declares a
+	 *                                  lifecycle callback with parameters
+	 */
+	private static void validateLifecycleCallbacks(Class<?> interceptorClass) {
+		for (Class<?> c = interceptorClass; c != null; c = c.getSuperclass())
+			for (final var method : c.getDeclaredMethods())
+				if ((AnnotationBridge.isAnnotationPresent(PostConstruct.class, method)
+						|| AnnotationBridge.isAnnotationPresent(PreDestroy.class, method)) //
+						&& method.getParameterCount() != 0)
+					throw new IllegalArgumentException(
+							"Lifecycle callback interceptor methods are not supported; @PostConstruct and @PreDestroy methods of an interceptor class must take no parameters: "
+									+ method);
 	}
 
 }

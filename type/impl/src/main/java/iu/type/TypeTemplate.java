@@ -32,6 +32,7 @@
 package iu.type;
 
 import java.beans.Introspector;
+import java.lang.annotation.Annotation;
 import java.lang.reflect.AnnotatedElement;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
@@ -39,6 +40,7 @@ import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -60,6 +62,7 @@ import edu.iu.type.IuConstructor;
 import edu.iu.type.IuReferenceKind;
 import edu.iu.type.IuType;
 import edu.iu.type.IuTypeReference;
+import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 
 /**
@@ -378,13 +381,13 @@ final class TypeTemplate<D, T> extends DeclaredElementBase<D, Class<T>> implemen
 	private Iterable<MethodFacade<? super T, ?>> initializeMethods() {
 		Queue<MethodFacade<? super T, ?>> rv = new ArrayDeque<>();
 		Set<List<Object>> declaredSignatures = new HashSet<>();
-		Map<List<Object>, MethodFacade<? super T, ?>> inheritedBySignature = new HashMap<>();
+		Map<List<Object>, List<MethodFacade<? super T, ?>>> inheritedBySignature = new HashMap<>();
 
 		if (!isNative()) {
 			final var declaredMethods = annotatedElement.getDeclaredMethods();
 			for (var method : declaredMethods) {
 				if (method.isSynthetic()) {
-					if (method.isBridge() && isOverrideBridge(method, declaredMethods))
+					if (method.isBridge() && TypeUtils.isOverrideBridge(method, declaredMethods))
 						declaredSignatures.add(signature(method)); // hides inherited erased signature
 					continue; // skip lambdas and bridges
 				}
@@ -402,33 +405,75 @@ final class TypeTemplate<D, T> extends DeclaredElementBase<D, Class<T>> implemen
 
 		for (var superType : hierarchy)
 			superType.template.postInit(() -> {
+				final var superClass = superType.template.erasedClass();
 				for (var inheritedMethod : superType.template.methods) {
 					var method = inheritedMethod.annotatedElement;
 					var mod = method.getModifiers();
 					if (Modifier.isStatic(mod) || Modifier.isPrivate(mod)) {
-						rv.offer(inheritedMethod); // never overridden
+						// never overridden; offered once, by the class that declares it, since
+						// each supertype's methods include its own inherited copies. Static and
+						// private interface methods aren't members of implementing classes.
+						if (method.getDeclaringClass() == superClass //
+								&& !superClass.isInterface())
+							rv.offer(inheritedMethod);
 						continue;
 					}
 
 					// drop copies overridden by this type
 					final var signature = signature(method);
-					if (declaredSignatures.contains(signature))
+					if (declaredSignatures.contains(signature) //
+							&& TypeUtils.isOverridden(method, annotatedElement))
 						continue;
 
 					// keep one inherited copy, resolved as Java does; supertypes
 					// may complete initialization in any order
-					final var resolved = inheritedBySignature.get(signature);
-					if (resolved == null //
-							|| isMoreSpecific(method, resolved.annotatedElement)) {
-						if (resolved != null)
+					final var copies = inheritedBySignature.computeIfAbsent(signature, s -> new ArrayList<>());
+					var keep = true;
+					for (final var i = copies.iterator(); i.hasNext();) {
+						final var resolved = i.next();
+						final var resolvedMethod = resolved.annotatedElement;
+						if (method.equals(resolvedMethod))
+							keep = false; // same method, by way of another supertype
+						else if (isDistinct(method, resolvedMethod))
+							continue; // package-private, not overridden: both are members
+						else if (isMoreSpecific(method, resolvedMethod)) {
 							rv.remove(resolved);
-						inheritedBySignature.put(signature, inheritedMethod);
+							i.remove();
+						} else
+							keep = false;
+					}
+
+					if (keep) {
+						copies.add(inheritedMethod);
 						rv.offer(inheritedMethod);
 					}
 				}
 			});
 
 		return rv;
+	}
+
+	/**
+	 * Determines if two inherited methods with the same signature are distinct
+	 * members, i.e., declared by classes, neither overriding the other.
+	 *
+	 * <p>
+	 * That is only the case for a package-private method and a method with the
+	 * same signature declared by a subclass in a different package (JLS
+	 * §8.4.8.1).
+	 * </p>
+	 *
+	 * @param a inherited method
+	 * @param b different inherited method with the same signature
+	 * @return true if both are members
+	 */
+	private static boolean isDistinct(Method a, Method b) {
+		final var aClass = a.getDeclaringClass();
+		final var bClass = b.getDeclaringClass();
+		// non-short-circuit, so coverage doesn't depend on the order supertypes
+		// complete initialization
+		return !(aClass.isInterface() | bClass.isInterface() //
+				| TypeUtils.isOverridden(a, bClass) | TypeUtils.isOverridden(b, aClass));
 	}
 
 	/**
@@ -456,43 +501,6 @@ final class TypeTemplate<D, T> extends DeclaredElementBase<D, Class<T>> implemen
 		else
 			return candidateClass != resolvedClass //
 					&& resolvedClass.isAssignableFrom(candidateClass);
-	}
-
-	/**
-	 * Determines if a bridge method forwards to an override declared by the same
-	 * class.
-	 *
-	 * <p>
-	 * javac emits two kinds of bridge:
-	 * </p>
-	 * <ul>
-	 * <li>A generic or covariant bridge, e.g. {@code get(Object)} forwarding to
-	 * the class's own {@code get(String)}, which overrides the inherited method
-	 * the bridge's signature matches.</li>
-	 * <li>A visibility bridge, which a public class declares for each public
-	 * method it inherits from a non-public superclass. It forwards to the
-	 * inherited method, which is not overridden.</li>
-	 * </ul>
-	 * <p>
-	 * A bridge is taken as an override bridge when the class also declares a
-	 * non-synthetic method with the same name and number of parameters. A
-	 * visibility bridge for a method that the class only overloads with the same
-	 * number of parameters is therefore treated as an override bridge, and hides
-	 * the inherited method.
-	 * </p>
-	 *
-	 * @param bridge          bridge method
-	 * @param declaredMethods all methods declared by the bridge's class
-	 * @return true if the bridge forwards to an override; false if it is a
-	 *         visibility bridge
-	 */
-	private static boolean isOverrideBridge(Method bridge, Method[] declaredMethods) {
-		for (final var method : declaredMethods)
-			if (!method.isSynthetic() //
-					&& method.getName().equals(bridge.getName()) //
-					&& method.getParameterCount() == bridge.getParameterCount())
-				return true;
-		return false;
 	}
 
 	private static List<Object> signature(Method method) {
@@ -628,14 +636,55 @@ final class TypeTemplate<D, T> extends DeclaredElementBase<D, Class<T>> implemen
 			});
 	}
 
+	/**
+	 * Gets the lifecycle callback methods of this type, in invocation order.
+	 *
+	 * <p>
+	 * Per Jakarta Annotations and Jakarta Interceptors, callbacks declared by a
+	 * superclass run before those declared by its subclasses, and a callback
+	 * overridden by a subclass is not invoked unless the override is itself
+	 * annotated. Only methods declared by this class and its superclasses are
+	 * lifecycle callbacks; methods declared by interfaces, and static methods, are
+	 * ignored.
+	 * </p>
+	 *
+	 * @param annotationType {@link PostConstruct} or {@link PreDestroy}
+	 * @return lifecycle callback methods, superclass methods first
+	 */
+	List<MethodFacade<? super T, ?>> lifecycleMethods(Class<? extends Annotation> annotationType) {
+		final Deque<Class<?>> classes = new ArrayDeque<>();
+		for (Class<?> c = annotatedElement; c != null; c = c.getSuperclass())
+			classes.push(c);
+
+		final List<MethodFacade<? super T, ?>> lifecycleMethods = new ArrayList<>();
+		for (final var c : classes)
+			for (final var method : methods())
+				if (method.annotatedElement.getDeclaringClass() == c //
+						&& !method.isStatic() //
+						&& method.hasAnnotation(annotationType))
+					lifecycleMethods.add(method);
+		return lifecycleMethods;
+	}
+
+	/**
+	 * Invokes the {@link PostConstruct} methods of an instance, without
+	 * interceptors.
+	 *
+	 * @param instance instance
+	 * @throws Exception from a {@link PostConstruct} method; remaining methods are
+	 *                   not invoked
+	 * @see #lifecycleMethods(Class)
+	 */
+	void postConstruct(Object instance) throws Exception {
+		for (final var method : lifecycleMethods(PostConstruct.class))
+			method.invoke(instance);
+	}
+
 	@Override
 	public void destroy(T instance) {
 		Throwable e = null;
-		for (final var method : annotatedMethods(PreDestroy.class))
-			e = IuException.suppress(e, () -> IuException.checkedInvocation(() -> {
-				method.exec(instance);
-				return null;
-			}));
+		for (final var method : lifecycleMethods(PreDestroy.class))
+			e = IuException.suppress(e, () -> method.invoke(instance));
 
 		final var interceptorFailure = InterceptorInstances.release(instance);
 		if (interceptorFailure != null)

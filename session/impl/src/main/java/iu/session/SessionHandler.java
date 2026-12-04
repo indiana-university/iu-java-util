@@ -137,12 +137,14 @@ public class SessionHandler implements IuSessionHandler {
 		else
 			cookieBuilder.append(path);
 
-		if (IuObject.equals(resourceUri.getScheme(), "https"))
+		// browsers reject SameSite=None without Secure
+		final var sameSite = s.getSameSite();
+		if (IuObject.equals(resourceUri.getScheme(), "https") //
+				|| "None".equals(sameSite))
 			cookieBuilder.append("; Secure");
 
 		cookieBuilder.append("; HttpOnly");
 
-		final var sameSite = s.getSameSite();
 		if (sameSite != null)
 			cookieBuilder.append("; SameSite=" + sameSite);
 		return cookieBuilder.toString();

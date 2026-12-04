@@ -134,6 +134,9 @@ public class ConstraintsTest {
 		@DecimalMax(value = "5.5", inclusive = false)
 		Number getBelowFivePointFive();
 
+		@DecimalMax("0.1")
+		Number getAtMostOneTenth();
+
 		@Digits(integer = 3, fraction = 2)
 		Number getDigits();
 
@@ -371,6 +374,120 @@ public class ConstraintsTest {
 		// 1000 strips to 1E+3: scale -3, precision 1, so four integer digits
 		assertTrue(valid("getDigits", Digits.class, new BigDecimal("100")));
 		assertFalse(valid("getDigits", Digits.class, new BigDecimal("1000")));
+	}
+
+	@Test
+	public void testDigitsDoesNotOverflowForAHugeExponent() {
+		// precision 1, scale -2147483647: 2147483648 integer digits, past int range
+		assertFalse(valid("getDigits", Digits.class, new BigDecimal("1E2147483647")));
+		assertTrue(valid("getDigits", Digits.class, new BigDecimal("1E-2")));
+		assertFalse(valid("getDigits", Digits.class, new BigDecimal("1E-2147483647")));
+	}
+
+	@Test
+	public void testDigitsDoesNotOverflowWhenStrippingAHugeExponent() {
+		// stripTrailingZeros() would need scale -2147483649 and throw ArithmeticException
+		assertFalse(valid("getDigits", Digits.class, "100E2147483647"));
+		assertFalse(valid("getDigits", Digits.class, new BigDecimal("-100E2147483647")));
+		assertFalse(valid("getDigits", Digits.class, "1E-2147483647"));
+		// out of BigDecimal range: not a numeral, so a violation
+		assertFalse(valid("getDigits", Digits.class, "1E-2147483648"));
+		assertFalse(valid("getDigits", Digits.class, "1.5E-2147483647"));
+	}
+
+	@Test
+	public void testDigitsIgnoresTrailingFractionZeros() {
+		assertTrue(valid("getDigits", Digits.class, new BigDecimal("1.50000")));
+		assertTrue(valid("getDigits", Digits.class, new BigDecimal("100.00")));
+		assertFalse(valid("getDigits", Digits.class, new BigDecimal("1.23400")));
+		assertTrue(valid("getDigits", Digits.class, new BigDecimal("0.0012").movePointRight(2)));
+		assertFalse(valid("getDigits", Digits.class, new BigDecimal("0.0012")));
+		assertTrue(valid("getDigits", Digits.class, new BigDecimal("0.01")));
+		assertTrue(valid("getDigits", Digits.class, new BigDecimal("-12.30")));
+	}
+
+	@Test
+	public void testDigitsCountsZeroAsOneIntegerDigit() {
+		assertTrue(valid("getDigits", Digits.class, new BigDecimal("0.000")));
+		assertTrue(valid("getDigits", Digits.class, new BigDecimal("0E+5")));
+		assertTrue(valid("getDigits", Digits.class, new BigDecimal("0E-2147483647")));
+		assertTrue(valid("getDigits", Digits.class, -0.0d));
+	}
+
+	@Test
+	public void testDigitsLongRunsOfZeros() {
+		final var zeros = "0".repeat(100_000);
+		assertFalse(valid("getDigits", Digits.class, "1" + zeros));
+		assertTrue(valid("getDigits", Digits.class, "1." + zeros));
+		assertFalse(valid("getDigits", Digits.class, "0." + zeros + "1"));
+		assertTrue(valid("getDigits", Digits.class, "0." + zeros));
+	}
+
+	@Test
+	public void testFractionDigits() {
+		assertEquals(0, Constraints.fractionDigits(new BigDecimal("1E+3")));
+		assertEquals(0, Constraints.fractionDigits(new BigDecimal("12")));
+		assertEquals(0, Constraints.fractionDigits(new BigDecimal("1.000")));
+		assertEquals(1, Constraints.fractionDigits(new BigDecimal("1.500")));
+		assertEquals(3, Constraints.fractionDigits(new BigDecimal("-0.001")));
+		assertEquals(2147483647, Constraints.fractionDigits(new BigDecimal("1E-2147483647")));
+	}
+
+	@Test
+	public void testFloatIsComparedAsItsOwnShortestDecimal() {
+		assertTrue(valid("getDigits", Digits.class, 1.1f));
+		assertTrue(valid("getDigits", Digits.class, 123.45f));
+		assertFalse(valid("getDigits", Digits.class, 1.125f));
+		assertTrue(valid("getAtMostOneTenth", DecimalMax.class, 0.1f));
+		assertFalse(valid("getAtMostOneTenth", DecimalMax.class, 0.10001f));
+		assertTrue(valid("getAtMostOneTenth", DecimalMax.class, 0.1d));
+	}
+
+	@Test
+	public void testNaNFailsEveryNumericConstraint() {
+		for (final var nan : List.<Object>of(Double.NaN, Float.NaN, "not a number")) {
+			assertFalse(valid("getAtLeastFive", Min.class, nan));
+			assertFalse(valid("getAtMostFive", Max.class, nan));
+			assertFalse(valid("getAtLeastFivePointFive", DecimalMin.class, nan));
+			assertFalse(valid("getAboveFivePointFive", DecimalMin.class, nan));
+			assertFalse(valid("getAtMostFivePointFive", DecimalMax.class, nan));
+			assertFalse(valid("getBelowFivePointFive", DecimalMax.class, nan));
+			assertFalse(valid("getDigits", Digits.class, nan));
+			assertFalse(valid("getPositive", Positive.class, nan));
+			assertFalse(valid("getPositiveOrZero", PositiveOrZero.class, nan));
+			assertFalse(valid("getNegative", Negative.class, nan));
+			assertFalse(valid("getNegativeOrZero", NegativeOrZero.class, nan));
+		}
+	}
+
+	@Test
+	public void testInfinitiesAreOrderedBeyondEveryBound() {
+		for (final var up : List.<Object>of(Double.POSITIVE_INFINITY, Float.POSITIVE_INFINITY)) {
+			assertTrue(valid("getAtLeastFive", Min.class, up));
+			assertFalse(valid("getAtMostFive", Max.class, up));
+			assertTrue(valid("getAboveFivePointFive", DecimalMin.class, up));
+			assertFalse(valid("getAtMostFivePointFive", DecimalMax.class, up));
+			assertTrue(valid("getPositive", Positive.class, up));
+			assertFalse(valid("getNegativeOrZero", NegativeOrZero.class, up));
+			assertFalse(valid("getDigits", Digits.class, up));
+		}
+		for (final var down : List.<Object>of(Double.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+			assertFalse(valid("getAtLeastFive", Min.class, down));
+			assertTrue(valid("getAtMostFive", Max.class, down));
+			assertFalse(valid("getAtLeastFivePointFive", DecimalMin.class, down));
+			assertTrue(valid("getBelowFivePointFive", DecimalMax.class, down));
+			assertTrue(valid("getNegative", Negative.class, down));
+			assertFalse(valid("getPositiveOrZero", PositiveOrZero.class, down));
+			assertFalse(valid("getDigits", Digits.class, down));
+		}
+	}
+
+	@Test
+	public void testNumericTextIsCompared() {
+		assertTrue(valid("getAtLeastFive", Min.class, "5"));
+		assertFalse(valid("getAtLeastFive", Min.class, "4.9"));
+		assertTrue(valid("getDigits", Digits.class, "123.45"));
+		assertFalse(valid("getDigits", Digits.class, "123.456"));
 	}
 
 	@Test

@@ -139,18 +139,40 @@ class ElContext {
 	 * Completes evaluation of this context.
 	 *
 	 * <p>
-	 * The completion action, when present, receives {@link #getResult()} before
-	 * default HTML escaping is applied to this context's string result. Escaping is
-	 * skipped when this context has been marked raw.
+	 * Default HTML escaping is applied to this context's string result first,
+	 * unless this context has been marked raw or is evaluating a match; the
+	 * completion action, when present, then receives {@link #getResult()}. A
+	 * completion action that inserts the result into rendered output, such as a
+	 * template expression, therefore never receives unescaped text unless the
+	 * expression explicitly requested it.
 	 * </p>
 	 */
 	void complete() {
-		if (then != null)
-			then.accept(getResult());
-
 		if (!raw //
+				&& matchResult == null //
 				&& (result instanceof JsonString s))
 			result = IuJson.string(StringEscapeUtils.escapeHtml4(s.getString()));
+
+		if (then != null)
+			then.accept(getResult());
+	}
+
+	/**
+	 * Sets the current result to a value that a child context has already
+	 * completed, and marks this context raw so that the value is not escaped a
+	 * second time.
+	 *
+	 * <p>
+	 * Used when a child context evaluates the remainder of this context's
+	 * expression, such as a conditional branch, so that the child's escaping, or
+	 * its explicit request for raw text, carries through unchanged.
+	 * </p>
+	 *
+	 * @param result completed result, or {@code null}
+	 */
+	void setCompletedResult(JsonValue result) {
+		setResult(result);
+		markAsRaw();
 	}
 
 	/**

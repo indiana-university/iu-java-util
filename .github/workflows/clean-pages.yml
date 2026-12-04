@@ -4,9 +4,20 @@ on: delete
 env:
   TZ: America/Indianapolis
 
+permissions:
+  contents: read
+
 jobs:
   clean-site:
+    # branches and tags share docs/<name>: clean only refs that publish there, so
+    # deleting a branch named like a release tag leaves that release's docs alone
+    if: >-
+      ( github.event.ref_type == 'branch'
+        && ( startsWith(github.event.ref, 'develop') || startsWith(github.event.ref, 'feature/') ) )
+      || ( github.event.ref_type == 'tag' && startsWith(github.event.ref, 'v') )
     runs-on: [ Linux ]
+    permissions:
+      contents: write
     container:
       image: registry.docker.iu.edu/eshr-architecture/ess-build:latest
       credentials:
@@ -19,16 +30,18 @@ jobs:
           ref: github_pages
 
       - name: Unpublish Docs
+        env:
+          REF: ${{ github.event.ref }}
         run: |
-          ref=${{ github.event.ref }}
+          ref="$REF"
           pwd
-          ls -ld . docs docs/$ref
-          git config --global --add safe.directory $PWD
-          if [ -d docs/$ref ]
+          ls -ld . docs "docs/$ref" || true
+          git config --global --add safe.directory "$PWD"
+          if [ -d "docs/$ref" ]
           then
             git config user.name eshrastg
             git config user.email ess-dev-l@iu.edu
-            git rm -r docs/$ref
+            git rm -r -- "docs/$ref"
             git commit -m "clean $ref"
             git push
           else

@@ -32,7 +32,7 @@ System properties read at bootstrap:
 | `iu.config` | folder containing `logging.properties` |
 | `iu.logging.file.path` | root log folder |
 | `iu.logging.file.maxSize` | maximum bytes per log file |
-| `iu.logging.file.nLimit` | number of backup files retained |
+| `iu.logging.file.nLimit` | number of backup files retained, 1 to 1000 (`IuLogHandler.MAX_FILE_N_LIMIT`); out of range is rejected at handler construction |
 
 ## The reflective boundary
 

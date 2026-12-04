@@ -64,7 +64,13 @@ public interface IuOidcAuthenticatedPrincipal extends Principal {
 	 * Gets when the end user was authenticated, which an ID token reports as
 	 * {@code auth_time} and a refresh token's lifetime is measured from.
 	 *
-	 * @return {@link Instant}
+	 * <p>
+	 * An authorization endpoint that finds no instant treats the principal as
+	 * expired, since an authentication that can't be aged is one nothing can
+	 * vouch for the age of.
+	 * </p>
+	 *
+	 * @return {@link Instant}; {@code null} reads as expired
 	 */
 	Instant getAuthnInstant();
 

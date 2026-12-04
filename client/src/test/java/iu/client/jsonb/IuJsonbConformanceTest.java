@@ -42,6 +42,8 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.SimpleTimeZone;
+import java.util.TimeZone;
 import java.util.function.Supplier;
 
 import org.junit.jupiter.api.Test;
@@ -131,6 +133,19 @@ public class IuJsonbConformanceTest {
 		failsAt("failed to write Holder.itemsByName[\"k\"].boom: boom", () -> jsonb.toJson(inMap));
 		failsAt("failed to write Holder.itemsByName[\"k\"].boom: boom",
 				() -> jsonb.adapt(Holder.class).toJson(inMap));
+	}
+
+	@Test
+	public void testTimeZoneKeepsDaylightRules() {
+		final var jsonb = jsonb(new JsonbConfig());
+		final var zone = jsonb.fromJson("\"America/New_York\"", TimeZone.class);
+		assertEquals("America/New_York", zone.getID());
+		assertTrue(zone.useDaylightTime());
+		assertTrue(zone.hasSameRules(TimeZone.getTimeZone("America/New_York")));
+		assertEquals("\"America/New_York\"", jsonb.toJson(zone));
+
+		assertEquals(new SimpleTimeZone(0, "UTC"), jsonb.fromJson("\"UTC\"", SimpleTimeZone.class));
+		assertThrows(JsonbException.class, () -> jsonb.fromJson("\"America/New_York\"", SimpleTimeZone.class));
 	}
 
 	public static class Lazy {

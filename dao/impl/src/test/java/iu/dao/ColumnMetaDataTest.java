@@ -613,6 +613,30 @@ public class ColumnMetaDataTest {
 	}
 
 	@Test
+	public void testNormalizeResult_charPaddingIsStrippedBeforeParsing() {
+		// a fixed-width CHAR(n) column pads what it stores with trailing blanks
+		final var uri = URI.create("https://example.iu.edu/a");
+		assertEquals(uri, col(CoercedEntity.class, "link").normalizeResult(uri + "   "));
+		assertEquals(Duration.ofMinutes(5L), col(DurationEntity.class, "charValue").normalizeResult("PT5M   "));
+		assertEquals(Boolean.TRUE, col(CoercedEntity.class, "active").normalizeResult("Y  "));
+		// text read into a String member is left as the database answered it
+		assertEquals("text  ", col(CoercedEntity.class, "label").normalizeResult("text  "));
+		// and the same for the conversions coerce performs
+		assertEquals(Status.ACTIVE, col(CoercedEntity.class, "status").normalizeResult("ACTIVE  "));
+		assertEquals(Status.ACTIVE, DaoUtils.coerce(Status.class, "ACTIVE  "));
+		assertEquals(Boolean.TRUE, DaoUtils.coerce(Boolean.class, "true  "));
+	}
+
+	@Test
+	public void testNormalizeResult_paddedSpaceBecomesNullForASpaceForNullColumn() {
+		// CHAR(n) reads the single space it stored back as n blanks
+		assertNull(col(InstantEntity.class, "label").normalizeResult("    "));
+		assertNull(col(InstantEntity.class, "label").normalizeResult(""));
+		// a value that is not text is never the space standing in for null
+		assertEquals(1234L, col(InstantEntity.class, "label").normalizeResult(1234L));
+	}
+
+	@Test
 	public void testNormalizeResult_valueAlreadyOfTheMembersType_isUnchanged() {
 		final var value = "already text";
 		assertSame(value, col(CoercedEntity.class, "label").normalizeResult(value));
