@@ -64,7 +64,7 @@ Migrating a call site from the old `IuValidator.validate(Type.class, value)` mea
 
 **Constraints refuse incompatible value types** rather than passing them. `Values` throws `UnsupportedOperationException`, and `ValidationWalk.evaluate` restates it with the offending path — `@Pattern` on an `Integer` property is a declaration error, and quietly reporting such a property as valid would hide it.
 
-**An unrepresentable number is a violation, not a declaration error.** NaN and text that is not a decimal numeral fail every numeric constraint; an infinity is ordered beyond every bound (so `+Infinity` passes `@Min` and `@Positive`) and fails `@Digits`. This follows the reference implementation and keeps a hostile input from escaping `validate()` as a `NumberFormatException`.
+**An unrepresentable number is a violation, not a declaration error.** NaN and text that is not a decimal numeral fail every numeric constraint; an infinity is ordered beyond every bound (so `+Infinity` passes `@Min` and `@Positive`) and fails `@Digits`. This follows the reference implementation and keeps a hostile input from escaping `validate()` as a `NumberFormatException`. `@Digits` counts digits without `BigDecimal.stripTrailingZeros()`, which throws `ArithmeticException` on `100E2147483647` and can be quadratic in trailing zeros on older runtimes: the integer count is `precision - scale` in `long` arithmetic (invariant under stripping), fraction trailing zeros are counted from the unscaled digits, and zero counts as one integer digit.
 
 ## Messages
 

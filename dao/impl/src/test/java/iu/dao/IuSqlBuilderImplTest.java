@@ -250,6 +250,15 @@ public class IuSqlBuilderImplTest {
 		private String note;
 	}
 
+	/** A key declared {@code CHARACTER} with no length, which is one wide. */
+	@Entity
+	@Table(name = "unsized", schema = "s")
+	public static class UnsizedCharEntity {
+		@Id
+		@Column(name = "CODE", columnDefinition = " character ")
+		private String code;
+	}
+
 	// shared instance
 	private final IuSqlBuilderImpl sqlBuilder = new IuSqlBuilderImpl();
 
@@ -260,19 +269,19 @@ public class IuSqlBuilderImplTest {
 	@Test
 	public void testCanonicalKey_differentSpellingsOfOneRowShareOneKey() {
 		final Map<String, Object> byProperty = new LinkedHashMap<>();
-		byProperty.put("code", "ab");
+		byProperty.put("code", "ab  "); // padded, as CHAR(4) reads back
 		byProperty.put("link", URI.create("https://example.edu/a"));
 		byProperty.put("id", 5L);
 
 		final Map<String, Object> byColumn = new LinkedHashMap<>();
 		byColumn.put("ID", 5); // an Integer for a long key
 		byColumn.put("LINK", "https://example.edu/a"); // a URI's text
-		byColumn.put("code", "ab  "); // padded, as CHAR(4) reads back
+		byColumn.put("CODE", "ab  ");
 
 		final var expected = new LinkedHashMap<String, Object>();
 		expected.put("id", 5L);
 		expected.put("link", "https://example.edu/a");
-		expected.put("code", "ab");
+		expected.put("code", "ab  ");
 
 		assertEquals(expected, sqlBuilder.canonicalKey(CanonicalEntity.class, byProperty));
 		assertEquals(expected, sqlBuilder.canonicalKey(CanonicalEntity.class, byColumn));
@@ -291,15 +300,44 @@ public class IuSqlBuilderImplTest {
 	}
 
 	@Test
+	public void testCanonicalKey_fixedCharTextIsNeverRebound() {
+		// shorter than CHAR(4): whether it matches the padded row is the database's
+		// to decide, and stripping or padding it would change what is bound
+		assertNull(sqlBuilder.canonicalKey(CanonicalEntity.class, Map.of("id", 5L, "link", "x:a", "code", "ab")));
+		// longer than the column
+		assertNull(sqlBuilder.canonicalKey(CanonicalEntity.class, Map.of("id", 5L, "link", "x:a", "code", "abcde")));
+		// filling the width, it binds as given
+		assertEquals("ab  ",
+				sqlBuilder.canonicalKey(CanonicalEntity.class, Map.of("id", 5L, "link", "x:a", "code", "ab  ")).get("code"));
+		// width counts characters, not UTF-16 units
+		assertEquals("ab😀 ", sqlBuilder
+				.canonicalKey(CanonicalEntity.class, Map.of("id", 5L, "link", "x:a", "code", "ab😀 ")).get("code"));
+
+		// a write of a row whose key does not fill the width cannot name it either
+		final var entity = new CanonicalEntity();
+		entity.id = 5L;
+		entity.link = URI.create("x:a");
+		entity.code = "ab";
+		final Map<String, Object> written = new LinkedHashMap<>();
+		for (final var property : sqlBuilder.getPrimaryKeyProperties(CanonicalEntity.class))
+			written.put(property, sqlBuilder.getForSql(entity, property));
+		assertNull(sqlBuilder.canonicalKey(CanonicalEntity.class, written));
+
+		// a single-character CHAR column is always full
+		assertEquals(Map.of("code", "Y"), sqlBuilder.canonicalKey(UnsizedCharEntity.class, Map.of("code", "Y")));
+		assertNull(sqlBuilder.canonicalKey(UnsizedCharEntity.class, Map.of("code", "")));
+	}
+
+	@Test
 	public void testCanonicalKey_otherThanExactlyThePrimaryKeyHasNone() {
 		// a non-key column
 		assertNull(sqlBuilder.canonicalKey(CanonicalEntity.class,
-				Map.of("id", 5L, "link", "x:a", "code", "ab", "note", "n")));
+				Map.of("id", 5L, "link", "x:a", "code", "ab  ", "note", "n")));
 		// a key column missing
 		assertNull(sqlBuilder.canonicalKey(CanonicalEntity.class, Map.of("id", 5L, "link", "x:a")));
 		// a key column named twice
 		assertNull(sqlBuilder.canonicalKey(CanonicalEntity.class,
-				Map.of("id", 5L, "ID", 5L, "link", "x:a", "code", "ab")));
+				Map.of("id", 5L, "ID", 5L, "link", "x:a", "code", "ab  ")));
 		// no key at all
 		assertNull(sqlBuilder.canonicalKey(NoIdEntity.class, Map.of()));
 		assertNull(sqlBuilder.canonicalKey(NoIdEntity.class, Map.of("name", "n")));
@@ -312,8 +350,8 @@ public class IuSqlBuilderImplTest {
 		assertNull(sqlBuilder.canonicalKey(NullableIdEntity.class, nullValue));
 		assertNull(sqlBuilder.canonicalKey(NullableIdEntity.class, Map.of("id", List.of(1L, 2L))));
 		// cannot be converted to the member's type
-		assertNull(sqlBuilder.canonicalKey(CanonicalEntity.class, Map.of("id", 5L, "link", "not a uri", "code", "ab")));
-		assertNull(sqlBuilder.canonicalKey(CanonicalEntity.class, Map.of("id", 5L, "link", 7, "code", "ab")));
+		assertNull(sqlBuilder.canonicalKey(CanonicalEntity.class, Map.of("id", 5L, "link", "not a uri", "code", "ab  ")));
+		assertNull(sqlBuilder.canonicalKey(CanonicalEntity.class, Map.of("id", 5L, "link", 7, "code", "ab  ")));
 		// converts, but would not bind as the value supplied would
 		assertNull(sqlBuilder.canonicalKey(KeyCoercedEntity.class, Map.of("active", "true")));
 		assertEquals(Map.of("active", "Y"), sqlBuilder.canonicalKey(KeyCoercedEntity.class, Map.of("active", true)));
@@ -337,11 +375,12 @@ public class IuSqlBuilderImplTest {
 	}
 
 	@Test
-	public void testFixedChar() {
+	public void testFixedCharWidth() {
 		final var canonical = EntityMetaData.of(CanonicalEntity.class);
-		assertTrue(IuSqlBuilderImpl.fixedChar(canonical.columns.get("code")));
-		assertFalse(IuSqlBuilderImpl.fixedChar(canonical.columns.get("note")));
-		assertFalse(IuSqlBuilderImpl.fixedChar(EntityMetaData.of(SqlColumnEntity.class).columns.get("expr")));
+		assertEquals(4, IuSqlBuilderImpl.fixedCharWidth(canonical.columns.get("code")));
+		assertEquals(0, IuSqlBuilderImpl.fixedCharWidth(canonical.columns.get("note")));
+		assertEquals(1, IuSqlBuilderImpl.fixedCharWidth(EntityMetaData.of(UnsizedCharEntity.class).columns.get("code")));
+		assertEquals(0, IuSqlBuilderImpl.fixedCharWidth(EntityMetaData.of(SqlColumnEntity.class).columns.get("expr")));
 	}
 
 	// =======================================================================

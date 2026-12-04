@@ -39,8 +39,10 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 
 import edu.iu.type.DefaultInterceptor;
 import edu.iu.type.IuAnnotatedElement;
@@ -97,6 +99,33 @@ final class InterceptorChain {
 
 	private record Snapshot(int version, List<Class<?>> interceptorClasses, List<Step> steps) {
 	}
+
+	/**
+	 * Creation of one interceptor instance for one target, claimed by a thread.
+	 */
+	private static final class Creation {
+		private final Thread thread;
+		private final CountDownLatch done = new CountDownLatch(1);
+		// written before done counts down, and read only after
+		private Throwable failure;
+
+		private Creation(Thread thread) {
+			this.thread = thread;
+		}
+	}
+
+	/**
+	 * Claimed creations, by target's interceptor instance map (identity) and
+	 * interceptor class. Guards itself and {@link #WAITING}; never held while
+	 * application code runs.
+	 */
+	private static final Map<Map<Class<?>, Object>, Map<Class<?>, Creation>> CREATING = new IdentityHashMap<>();
+
+	/**
+	 * Creation each waiting thread is waiting for, to detect circular
+	 * initialization across threads.
+	 */
+	private static final Map<Thread, Creation> WAITING = new HashMap<>();
 
 	private final Executable executable;
 	private final IuAnnotatedElement element;
@@ -179,7 +208,7 @@ final class InterceptorChain {
 		return target;
 	}
 
-	private Map<Class<?>, Object> instances(Object target, Snapshot snapshot) {
+	private Map<Class<?>, Object> instances(Object target, Snapshot snapshot) throws InterruptedException {
 		final var instances = InterceptorInstances.of(target);
 		create(instances, snapshot);
 		return instances;
@@ -193,30 +222,115 @@ final class InterceptorChain {
 	 * Creation runs the interceptor's constructor and {@code @PostConstruct}
 	 * methods, so it must happen at most once per target and interceptor class:
 	 * an instance created and then discarded would have been initialized, but
-	 * never destroyed. Concurrent first calls on the same target therefore
-	 * serialize on the target's instance map, and all but the first find the
-	 * instance already created.
+	 * never destroyed. The first call claims creation of each (target,
+	 * interceptor class) pair; concurrent first calls wait for it, then use the
+	 * instance it publishes, or fail with its cause. A failed creation is
+	 * unclaimed, so a later call may retry it.
 	 * </p>
 	 * <p>
-	 * {@link Map#computeIfAbsent(Object, java.util.function.Function)} isn't used,
-	 * because the interceptor's constructor and {@code @PostConstruct} methods are
-	 * application code, which may call an intercepted method on the same target
-	 * (e.g., through an injected resource). That call creates any instance it
-	 * needs from inside this one's creation, which a monitor permits, being
-	 * reentrant, but a mapping function updating its own map must not do.
+	 * No lock is held while the interceptor's constructor and
+	 * {@code @PostConstruct} methods run. They are application code, which may
+	 * call an intercepted method on the same or another target (e.g., through an
+	 * injected resource); that call creates the instances it needs, except one
+	 * this thread is already creating. Reaching such a pair, or waiting for a
+	 * thread that is itself (transitively) waiting for this one, is circular
+	 * initialization, which fails rather than recurring without bound or
+	 * deadlocking.
 	 * </p>
 	 *
 	 * @param instances interceptor instances of one target, by interceptor class;
 	 *                  shared by all callers on that target
 	 * @param snapshot  resolved chain
+	 * @throws InterruptedException if interrupted while waiting for another
+	 *                              thread to create an instance
 	 */
-	private void create(Map<Class<?>, Object> instances, Snapshot snapshot) {
+	private void create(Map<Class<?>, Object> instances, Snapshot snapshot) throws InterruptedException {
 		for (final var interceptorClass : snapshot.interceptorClasses)
 			if (!instances.containsKey(interceptorClass))
-				synchronized (instances) {
-					if (!instances.containsKey(interceptorClass))
-						instances.put(interceptorClass, InterceptorInstances.create(interceptorClass));
+				create(instances, interceptorClass);
+	}
+
+	/**
+	 * Creates one interceptor instance for a target, unless another call already
+	 * has.
+	 *
+	 * @param instances        interceptor instances of one target
+	 * @param interceptorClass interceptor class
+	 * @throws IllegalStateException if initialization is circular, or failed in
+	 *                               another thread
+	 * @throws InterruptedException  if interrupted while waiting for another
+	 *                               thread to create the instance
+	 */
+	private void create(Map<Class<?>, Object> instances, Class<?> interceptorClass) throws InterruptedException {
+		final var current = Thread.currentThread();
+		while (true) {
+			final Creation creation;
+			synchronized (CREATING) {
+				if (instances.containsKey(interceptorClass))
+					return;
+
+				final var claimed = CREATING.computeIfAbsent(instances, k -> new HashMap<>());
+				final var existing = claimed.get(interceptorClass);
+				if (existing == null) {
+					creation = new Creation(current);
+					claimed.put(interceptorClass, creation);
+				} else {
+					for (var c = existing; c != null; c = WAITING.get(c.thread))
+						if (c.thread == current)
+							throw new IllegalStateException("Circular interceptor initialization: "
+									+ interceptorClass.getName() + " for " + targetClass.getName());
+					WAITING.put(current, existing);
+					creation = existing;
 				}
+			}
+
+			if (creation.thread == current) {
+				final Object instance;
+				try {
+					instance = InterceptorInstances.create(interceptorClass);
+				} catch (Throwable e) {
+					finish(instances, interceptorClass, creation, null, e);
+					throw e;
+				}
+				finish(instances, interceptorClass, creation, instance, null);
+				return;
+			}
+
+			try {
+				creation.done.await();
+			} finally {
+				synchronized (CREATING) {
+					WAITING.remove(current);
+				}
+			}
+			if (creation.failure != null)
+				throw new IllegalStateException("Interceptor initialization failed in another thread: "
+						+ interceptorClass.getName() + " for " + targetClass.getName(), creation.failure);
+		}
+	}
+
+	/**
+	 * Publishes the outcome of a claimed creation, and wakes any callers waiting
+	 * for it.
+	 *
+	 * @param instances        interceptor instances of one target
+	 * @param interceptorClass interceptor class
+	 * @param creation         claimed creation
+	 * @param instance         initialized instance; null if creation failed
+	 * @param failure          creation failure; null if creation succeeded
+	 */
+	private static void finish(Map<Class<?>, Object> instances, Class<?> interceptorClass, Creation creation,
+			Object instance, Throwable failure) {
+		synchronized (CREATING) {
+			if (failure == null)
+				instances.put(interceptorClass, instance);
+			final var claimed = CREATING.get(instances);
+			claimed.remove(interceptorClass);
+			if (claimed.isEmpty())
+				CREATING.remove(instances);
+		}
+		creation.failure = failure;
+		creation.done.countDown();
 	}
 
 	private Snapshot snapshot() {

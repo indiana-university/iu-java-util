@@ -209,10 +209,23 @@ class ComponentResource<T> implements IuResource<T> {
 		if (shared) {
 			final var i = get();
 			final var impl = TypeFactory.resolveRawClass(i.getClass());
-			impl.lifecycleMethods(PreDestroy.class).forEach(m -> IuException.unchecked(() -> {
-				LOG.config("pre destroy exec " + m + " " + i);
-				return m.invoke(i);
-			}));
+			Throwable e = null;
+			for (final var m : impl.lifecycleMethods(PreDestroy.class))
+				e = IuException.suppress(e, () -> {
+					LOG.config("pre destroy exec " + m + " " + i);
+					m.invoke(i);
+				});
+
+			// interceptors are destroyed with their target; see TypeTemplate#destroy
+			final var interceptorFailure = InterceptorInstances.release(i);
+			if (interceptorFailure != null)
+				if (e == null)
+					e = interceptorFailure;
+				else
+					e.addSuppressed(interceptorFailure);
+
+			if (e != null)
+				throw IuException.unchecked(e);
 		} else
 			throw new IllegalStateException("not shared");
 	}

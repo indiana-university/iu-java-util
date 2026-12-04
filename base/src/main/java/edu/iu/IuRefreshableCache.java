@@ -247,8 +247,9 @@ import java.util.logging.Logger;
  * </p>
  *
  * <p>
- * <strong>Implementation Note:</strong> apart from a clear-all and
- * {@link #close()}, which drain it outright, the queue is drained only by
+ * <strong>Implementation Note:</strong> apart from a clear-all, which drains
+ * every event that precedes it, and {@link #close()}, which drains it
+ * outright, the queue is drained only by
  * cached lookups, and the scan stops at the first matching event. A workload
  * with no cached reads, or one whose reads match early in the queue, does not
  * purge. Scan cost is proportional to queue depth, which is bounded by the
@@ -893,209 +894,203 @@ public class IuRefreshableCache<K, V> implements UnsafeFunction<K, V>, AutoClose
 	 */
 	@Override
 	public V apply(K key) throws Throwable {
-		return apply(key, null);
-	}
+		// the lookup is run again, with the deadline of the first attempt, when the
+		// invocation a caller was waiting on is superseded before it completes, so a
+		// caller never observes the cancellation of an invocation it did not cancel
+		// itself, and never waits longer in total than the call TTL it first read
+		Instant deadline = null;
+		while (true) {
+			if (closed)
+				throw new IllegalStateException("Refreshable cache is closed");
 
-	/**
-	 * Resolves a potentially cached value, as {@link #apply(Object)} does.
-	 *
-	 * <p>
-	 * Run again, with the deadline of the first attempt, when the invocation a
-	 * caller was waiting on is superseded before it completes, so a caller never
-	 * observes the cancellation of an invocation it did not cancel itself, and
-	 * never waits longer in total than the call TTL it first read.
-	 * </p>
-	 *
-	 * @param key      cache key
-	 * @param deadline instant by which a caller waiting on a first load must be
-	 *                 served; null to start a new call TTL from this invocation
-	 * @return value associated with the key; null if the resolved value is null
-	 * @throws Throwable as described for {@link #apply(Object)}
-	 */
-	private V apply(K key, Instant deadline) throws Throwable {
-		if (closed)
-			throw new IllegalStateException("Refreshable cache is closed");
+			// one snapshot per invocation, so a configuration change taking effect
+			// mid-invocation cannot be observed inconsistently
+			final var cacheHint = cacheHintFunction.apply(key);
+			final var config = config();
+			final var refreshTtl = refreshTtl(config);
+			final var callTtl = callTtl(config);
+			final var exec = exec(config);
 
-		// one snapshot per invocation, so a configuration change taking effect
-		// mid-invocation cannot be observed inconsistently
-		final var cacheHint = cacheHintFunction.apply(key);
-		final var config = config();
-		final var refreshTtl = refreshTtl(config);
-		final var callTtl = callTtl(config);
-		final var exec = exec(config);
+			final Duration cacheTtl;
+			final IuCacheMap<K, CachedResult> cache;
+			if (refreshTtl != null) {
+				cacheTtl = cacheTtl(config, refreshTtl);
+				cache = cache(cacheTtl);
+			} else {
+				cacheTtl = null;
+				cache = null;
+			}
 
-		final Duration cacheTtl;
-		final IuCacheMap<K, CachedResult> cache;
-		if (refreshTtl != null) {
-			cacheTtl = cacheTtl(config, refreshTtl);
-			cache = cache(cacheTtl);
-		} else {
-			cacheTtl = null;
-			cache = null;
-		}
+			final var noCache = cache == null //
+					|| cacheHint == null //
+					|| cacheHint.shouldClear(key);
 
-		final var noCache = cache == null //
-				|| cacheHint == null //
-				|| cacheHint.shouldClear(key);
+			final var start = Instant.now();
+			final var waitUntil = deadline == null ? start.plus(callTtl) : deadline;
+			if (noCache) {
+				// not caching, exec call and join in-line
+				final var result = await(call(exec, () -> IuException.checked(key, refreshFunction)),
+						Duration.between(Instant.now(), waitUntil), true);
 
-		final var start = Instant.now();
-		if (noCache) {
-			// not caching, exec call and join in-line
-			final var result = await(call(exec, () -> IuException.checked(key, refreshFunction)), callTtl, true);
-
-			if (cache == null)
-				finer("no-cache", key, start);
-			else
-
-			// successful at this point, invalidate cache entries by hint
-			if (cacheHint != null)
-				fine(raise(cache, cacheHint), key, start);
-
-			else // no cache hint -> skip cache
-				finer("skip-cache", key, start);
-
-			return result;
-		}
-
-		// a lock-free read on the hit path; only a miss pays for the entry's creation
-		var cached = cache.get(key);
-		if (cached == null)
-			cached = cache.computeIfAbsent(key, a -> new CachedResult());
-
-		// nothing older than this can match an entry that is still cached, so these
-		// are dropped from the head rather than found by walking the queue
-		final var hintPurgeThreshold = Instant.now().minus(cacheTtl);
-		for (var head = hintQueue.peek(); //
-				head != null && !head.time.isAfter(hintPurgeThreshold); //
-				head = hintQueue.peek())
-			hintQueue.poll();
-
-		final Future<V> pendingCall;
-		synchronized (cached) {
-			final var now = Instant.now();
-
-			boolean clearedByHint = false;
-
-			// every queued invalidation precedes this entry's own position unless the
-			// sequence has advanced since it was read, so the common case — no write
-			// since the last read of this key — costs one comparison rather than a
-			// walk of the queue
-			final var seq = eventSeq.get();
-			if (cached.readSeq < seq) {
-				// an entry stored concurrently with a clear-all, by a refresh or a
-				// publication that read before it, is discarded as the clear would have
-				if (cached.readSeq < clearedAtSeq.get())
-					clearedByHint = true;
+				if (cache == null)
+					finer("no-cache", key, start);
 				else
-					for (final var event : hintQueue)
-						if (event.seq > cached.readSeq //
-								&& event.hint.shouldClear(key)) {
-							// short-circuit on first matching clear event
-							clearedByHint = true;
-							break;
-						}
 
-				if (clearedByHint) {
-					cached.value = null;
-					// the entry now stands where the invalidation was observed from, so the
-					// same invalidation neither clears it again on the next read nor
-					// abandons the refresh dispatched below to replace it
-					cached.readSeq = seq;
+				// successful at this point, invalidate cache entries by hint
+				if (cacheHint != null)
+					fine(raise(cache, cacheHint), key, start);
+
+				else // no cache hint -> skip cache
+					finer("skip-cache", key, start);
+
+				return result;
+			}
+
+			// a lock-free read on the hit path; only a miss pays for the entry's creation
+			var cached = cache.get(key);
+			if (cached == null)
+				cached = cache.computeIfAbsent(key, a -> new CachedResult());
+
+			// nothing older than this can match an entry that is still cached, so these
+			// are dropped from the head rather than found by walking the queue
+			final var hintPurgeThreshold = Instant.now().minus(cacheTtl);
+			for (var head = hintQueue.peek(); //
+					head != null && !head.time.isAfter(hintPurgeThreshold); //
+					head = hintQueue.peek())
+				hintQueue.poll();
+
+			final Future<V> pendingCall;
+			synchronized (cached) {
+				final var now = Instant.now();
+
+				boolean clearedByHint = false;
+
+				// every queued invalidation precedes this entry's own position unless the
+				// sequence has advanced since it was read, so the common case — no write
+				// since the last read of this key — costs one comparison rather than a
+				// walk of the queue
+				final var seq = eventSeq.get();
+				if (cached.readSeq < seq) {
+					// an entry stored concurrently with a clear-all, by a refresh or a
+					// publication that read before it, is discarded as the clear would have
+					if (cached.readSeq < clearedAtSeq.get())
+						clearedByHint = true;
+					else
+						for (final var event : hintQueue)
+							if (event.seq > cached.readSeq //
+									&& event.hint.shouldClear(key)) {
+								// short-circuit on first matching clear event
+								clearedByHint = true;
+								break;
+							}
+
+					if (clearedByHint) {
+						cached.value = null;
+						// the entry now stands where the invalidation was observed from, so the
+						// same invalidation neither clears it again on the next read nor
+						// abandons the refresh dispatched below to replace it
+						cached.readSeq = seq;
+					}
 				}
-			}
 
-			// still fresh under the refresh TTL currently in effect
-			if (cached.value != null && cached.refreshedAt.plus(refreshTtl).isAfter(now)) {
-				finer("cache-hit", key, start);
-				return cached.value.orElse(null);
-			}
+				// still fresh under the refresh TTL currently in effect
+				if (cached.value != null && cached.refreshedAt.plus(refreshTtl).isAfter(now)) {
+					finer("cache-hit", key, start);
+					return cached.value.orElse(null);
+				}
 
-			// abandon a refresh that has outlived the call TTL, so a hung call cannot
-			// block all later refreshes for this key
-			if (cached.refresh != null //
-					&& (clearedByHint || cached.refreshStartedAt.plus(callTtl).isBefore(now))) {
-				cached.refresh.cancel(true);
-				cached.refresh = null;
-			}
+				// abandon a refresh that has outlived the call TTL, so a hung call cannot
+				// block all later refreshes for this key
+				if (cached.refresh != null //
+						&& (clearedByHint || cached.refreshStartedAt.plus(callTtl).isBefore(now))) {
+					cached.refresh.cancel(true);
+					cached.refresh = null;
+				}
 
-			if (cached.refresh == null) {
-				final var generation = ++cached.generation;
-				cached.refreshStartedAt = now;
+				if (cached.refresh == null) {
+					final var generation = ++cached.generation;
+					cached.refreshStartedAt = now;
 
-				final var toRefresh = cached;
-				try {
-					final Callable<V> call = () -> {
-						// read before the backing source is, so an invalidation raised
-						// while this call runs is newer than the values it publishes
-						final var readAtSeq = eventSeq.get();
-						final var result = IuException.checked(key, refreshFunction);
+					final var toRefresh = cached;
+					try {
+						final Callable<V> call = () -> {
+							// read before the backing source is, so an invalidation raised
+							// while this call runs is newer than the values it publishes
+							final var readAtSeq = eventSeq.get();
+							final var result = IuException.checked(key, refreshFunction);
 
-						// inspect and cache embedded values when caching this result
-						final var embeddedValues = cacheHint.inspect(result);
-						if (embeddedValues != null //
-								&& !embeddedValues.isEmpty())
-							embeddedValues.forEach((k, v) -> {
+							// inspect and cache embedded values when caching this result
+							final var embeddedValues = cacheHint.inspect(result);
+							if (embeddedValues != null //
+									&& !embeddedValues.isEmpty())
+								embeddedValues.forEach((k, v) -> {
 
-								// per key, so a write to something this result says nothing
-								// about does not discard every value it carried
-								if (invalidatedSince(k, readAtSeq))
-									return;
+									// per key, so a write to something this result says nothing
+									// about does not discard every value it carried
+									if (invalidatedSince(k, readAtSeq))
+										return;
 
-								var embeddedResult = cache.get(k);
-								if (embeddedResult == null)
-									embeddedResult = cache.computeIfAbsent(k, a -> new CachedResult());
+									var embeddedResult = cache.get(k);
+									if (embeddedResult == null)
+										embeddedResult = cache.computeIfAbsent(k, a -> new CachedResult());
 
-								// stored again only when the value was actually taken, so
-								// an entry left as it stands keeps its own expiration
-								if (embeddedResult.accept(now, readAtSeq, v))
-									cache.put(k, embeddedResult);
-							});
+									// stored again only when the value was actually taken, so
+									// an entry left as it stands keeps its own expiration
+									if (embeddedResult.accept(now, readAtSeq, v))
+										cache.put(k, embeddedResult);
+								});
 
-						return result;
-					};
+							return result;
+						};
 
-					cached.refresh = call(exec, () -> toRefresh.refresh(cache, cacheHint, key, call, generation));
+						cached.refresh = call(exec, () -> toRefresh.refresh(cache, cacheHint, key, call, generation));
 
-				} catch (RuntimeException e) {
-					// the refresh could not be dispatched at all, e.g. the pending queue is
-					// full; a stale result is still better than no result
-					cached.refreshStartedAt = null;
-					if (cached.value == null)
-						throw e;
+					} catch (RuntimeException e) {
+						// the refresh could not be dispatched at all, e.g. the pending queue is
+						// full; a stale result is still better than no result
+						cached.refreshStartedAt = null;
+						if (cached.value == null)
+							throw e;
 
-					// FINE, not INFO: key is caller-supplied and may not be safe to publish at
-					// a level a deployment watches by default
-					LOG.log(Level.FINE, e,
-							() -> "Remote call refresh could not be dispatched, serving last good result for " + key);
+						// FINE, not INFO: key is caller-supplied and may not be safe to publish at
+						// a level a deployment watches by default
+						LOG.log(Level.FINE, e,
+								() -> "Remote call refresh could not be dispatched, serving last good result for " + key);
+						return cached.value.orElse(null);
+					}
+				}
+				pendingCall = cached.refresh;
+
+				// a result has been cached, so refresh is background-only from here on
+				if (cached.value != null) {
+					fine("cache-hit-refresh", key, start);
 					return cached.value.orElse(null);
 				}
 			}
-			pendingCall = cached.refresh;
 
-			// a result has been cached, so refresh is background-only from here on
-			if (cached.value != null) {
-				fine("cache-hit-refresh", key, start);
-				return cached.value.orElse(null);
+			// nothing cached yet: all initial callers wait on this one invocation, which
+			// is left running on timeout so it can still populate the cache
+			final V result;
+			try {
+				result = await(pendingCall, Duration.between(Instant.now(), waitUntil), false);
+			} catch (CancellationException e) {
+				// thrown by the refresh function itself, not a supersession: the call ran
+				// to completion and failed, so its failure is the caller's to observe
+				if (!pendingCall.isCancelled())
+					throw e;
+
+				// the invocation was superseded while this caller waited on it: by a value
+				// published or embedded for the key, by an invalidation, or by a refresh
+				// that replaced it after it outlived the call TTL. Each leaves either a
+				// value or a replacement invocation in its place, so the lookup is run
+				// again against that, within what remains of this caller's call TTL.
+				fine("cache-miss-superseded", key, start);
+				deadline = waitUntil;
+				continue;
 			}
+			fine("cache-miss", key, start);
+			return result;
 		}
-
-		// nothing cached yet: all initial callers wait on this one invocation, which
-		// is left running on timeout so it can still populate the cache
-		final var waitUntil = deadline == null ? start.plus(callTtl) : deadline;
-		final V result;
-		try {
-			result = await(pendingCall, Duration.between(Instant.now(), waitUntil), false);
-		} catch (CancellationException e) {
-			// the invocation was superseded while this caller waited on it: by a value
-			// published or embedded for the key, by an invalidation, or by a refresh
-			// that replaced it after it outlived the call TTL. Each leaves either a
-			// value or a replacement invocation in its place, so the lookup is run
-			// again against that, within what remains of this caller's call TTL.
-			fine("cache-miss-superseded", key, start);
-			return apply(key, waitUntil);
-		}
-		fine("cache-miss", key, start);
-		return result;
 	}
 
 	/**
@@ -1136,12 +1131,14 @@ public class IuRefreshableCache<K, V> implements UnsafeFunction<K, V>, AutoClose
 			// advanced before anything is discarded, so a value read before this point
 			// that is published while the clear is in progress, or at any time after
 			// it, is recognized as predating the clear and is discarded too
-			clearedAtSeq.accumulateAndGet(eventSeq.incrementAndGet(), Math::max);
+			final var cleared = eventSeq.incrementAndGet();
+			clearedAtSeq.accumulateAndGet(cleared, Math::max);
 
-			// drained before the cache, so an event queued concurrently with this
-			// clear survives to invalidate entries repopulated after it; every
-			// event already queued is made moot by the clear that follows
-			hintQueue.clear();
+			// every event that precedes the clear is made moot by it. One that follows
+			// it survives to invalidate entries repopulated after the clear, even if it
+			// was queued before this drain, so events are drained by position rather
+			// than all at once
+			hintQueue.removeIf(event -> event.seq < cleared);
 			cache.clear();
 			return "clear-cache";
 		}

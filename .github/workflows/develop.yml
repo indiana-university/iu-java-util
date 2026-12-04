@@ -1,8 +1,9 @@
 # Description
 # -----------
 # Builds and verifies `develop`, or any `develop*` branch, and deploys its Maven
-# artifacts. Runs on every push, or on demand. Runs on the same branch queue
-# rather than overlap, so snapshots and documentation publish in push order.
+# artifacts. Runs on every push, or on demand. Runs on the same branch never
+# overlap, so snapshots and documentation publish in push order; a push made
+# while another run is already waiting replaces that waiting run.
 #
 # The first Maven step compiles and builds javadoc; the second runs the tests
 # and coverage checks and deploys, deferring every upload until all modules

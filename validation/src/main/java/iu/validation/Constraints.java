@@ -252,6 +252,36 @@ final class Constraints {
 	}
 
 	/**
+	 * Counts the significant fraction digits of a non-zero number, ignoring
+	 * trailing zeros.
+	 *
+	 * <p>
+	 * Equivalent to {@code max(stripTrailingZeros().scale(), 0)}, without
+	 * {@link BigDecimal#stripTrailingZeros()}: that throws
+	 * {@link ArithmeticException} when stripping would carry the scale below
+	 * {@link Integer#MIN_VALUE} ({@code 100E2147483647}), and divides once per
+	 * trailing zero on some runtimes. Only zeros within the scale matter, and the
+	 * digits of the unscaled value are rendered in a single conversion.
+	 * </p>
+	 *
+	 * @param number non-zero number
+	 * @return number of fraction digits up to the last non-zero digit
+	 */
+	static int fractionDigits(BigDecimal number) {
+		var fraction = number.scale();
+		if (fraction <= 0)
+			return 0;
+
+		final var unscaled = number.unscaledValue().toString();
+		var i = unscaled.length() - 1;
+		while (fraction > 0 && unscaled.charAt(i) == '0') {
+			fraction--;
+			i--;
+		}
+		return fraction;
+	}
+
+	/**
 	 * Compiles and caches a regular expression.
 	 *
 	 * @param regexp regular expression
@@ -312,14 +342,22 @@ final class Constraints {
 						(c, r) -> ((DecimalMax) c).inclusive() ? r <= 0 : r < 0)), //
 				Map.entry(Digits.class, optional((c, v) -> {
 					final var digits = (Digits) c;
-					final var finite = Values.number(v);
-					if (finite == null)
+					final var number = Values.number(v);
+					if (number == null)
 						return false;
 
-					// long arithmetic: precision - scale overflows int for 1E2147483647
-					final var number = finite.stripTrailingZeros();
-					final long fraction = Math.max(number.scale(), 0);
-					final var integer = (long) number.precision() - number.scale();
+					final long integer;
+					final int fraction;
+					if (number.signum() == 0) {
+						// one integer digit, as stripTrailingZeros() reports for any zero
+						integer = 1;
+						fraction = 0;
+					} else {
+						// precision - scale is invariant under stripping trailing zeros;
+						// long arithmetic: it overflows int for 1E2147483647
+						integer = (long) number.precision() - number.scale();
+						fraction = fractionDigits(number);
+					}
 					return integer <= digits.integer() && fraction <= digits.fraction();
 				})), //
 

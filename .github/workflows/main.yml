@@ -9,7 +9,15 @@
 #
 # The deploy job runs in the `release` environment. Restrict that environment
 # to `v*` tags, and limit who may create them with a tag ruleset, so only a
-# release can use its secrets. Releases queue rather than overlap.
+# release can use its secrets. It also mounts no host Maven repository: the
+# branch workflows share one on the runner host, and Maven trusts whatever is
+# already cached there without re-verifying it, so a branch build could plant
+# a plugin or dependency that a release would then run. A release resolves
+# everything from the remote repository into a clean container instead.
+#
+# Releases never overlap. GitHub holds at most one release waiting behind the
+# one running, though: a tag pushed while another is already waiting cancels
+# the waiting one, which then has to be re-run.
 #
 # Documentation is published to github_pages under docs/<tag>.
 
@@ -40,8 +48,6 @@ jobs:
       credentials:
         username: ${{ secrets.REGISTRY_USERNAME }}
         password: ${{ secrets.REGISTRY_PASSWORD }}
-      volumes:
-        - /opt/actions/cache/m2/repository:/root/.m2/repository
 
     services:
       postgres:

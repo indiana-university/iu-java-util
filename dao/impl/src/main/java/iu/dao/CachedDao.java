@@ -167,7 +167,12 @@ import jakarta.transaction.TransactionSynchronizationRegistry;
  *
  * <p>
  * A write republishing the row it just wrote wants the opposite order, so it
- * takes its mark <em>after</em> raising its own invalidation.
+ * takes its mark <em>after</em> raising its own invalidation. Inside an active
+ * transaction that invalidation is not raised until commit, so the
+ * republication's mark is taken at commit too, after every buffered
+ * invalidation has been raised. A mark taken at the write would predate the
+ * reads other threads make while the transaction is open, and a row one of them
+ * cached as it stood before the write would then outrank the republication.
  * </p>
  *
  * <h2>What a read publishes</h2>
@@ -260,8 +265,9 @@ final class CachedDao implements IuDao {
 	 *
 	 * <p>
 	 * Ordered: invalidations are raised before injections, so a row republished by
-	 * a write is not discarded by that same write's invalidation. Each injection
-	 * carries the mark taken before the read that produced it.
+	 * a write is not discarded by that same write's invalidation. An injection of a
+	 * read carries the mark taken before the read; a write's republication takes
+	 * its mark when it runs, after the invalidations.
 	 * </p>
 	 */
 	private static final class Pending {
@@ -697,13 +703,24 @@ final class CachedDao implements IuDao {
 						|| status == Status.STATUS_ACTIVE);
 
 		// a republished row is not invalidated by the write that produced it, so the
-		// hint spares its key and the mark below is taken after the hint is raised
+		// hint spares its key and the mark is taken after the hint is raised
 		invalidate(writeHint(type, republishing ? null : loadKey));
 
-		if (republishing)
-			// copied now, not at commit: the caller still holds this bean and may go
-			// on modifying it after the write that published it
-			publish(loadKey, Collections.singletonList(DaoCopy.copyOf(bean)), cache.mark());
+		if (!republishing)
+			return;
+
+		// copied now, not at commit: the caller still holds this bean and may go on
+		// modifying it after the write that published it
+		final var value = Collections.singletonList(DaoCopy.copyOf(bean));
+		if (status == Status.STATUS_ACTIVE)
+			// the invalidation above is only buffered, so a mark taken now would
+			// predate it, and every read a concurrent reader makes before the commit;
+			// such a read can cache the row as it stood before this write, and would
+			// then outrank the republication. Marked at commit instead, after the
+			// buffered invalidations are raised, as it would be outside a transaction.
+			pending().injections.add(() -> cache.publish(loadKey, value, cache.mark()));
+		else
+			cache.publish(loadKey, value, cache.mark());
 	}
 
 	/**
@@ -885,22 +902,43 @@ final class CachedDao implements IuDao {
 		invalidate(IuRefreshableCacheHint.clearAll());
 	}
 
+	/**
+	 * Runs a bulk write through the delegate, then discards everything this cache
+	 * holds.
+	 *
+	 * <p>
+	 * A bulk write that fails may already have written some of its rows, and
+	 * {@link IuDao} leaves those written, so a failure discards everything at once,
+	 * on the same terms as {@link #failed(Object)}: not buffered for a commit,
+	 * whatever the transaction status.
+	 * </p>
+	 *
+	 * @param write delegated bulk write
+	 */
+	private void bulkWrite(Runnable write) {
+		try {
+			write.run();
+		} catch (RuntimeException e) {
+			// a no-op when the configuration in effect disables caching
+			cache.invalidate(IuRefreshableCacheHint.clearAll());
+			throw e;
+		}
+		invalidateEverything();
+	}
+
 	@Override
 	public void insertBeans(Iterable<?> beans) {
-		delegate.insertBeans(beans);
-		invalidateEverything();
+		bulkWrite(() -> delegate.insertBeans(beans));
 	}
 
 	@Override
 	public void updateBeans(Iterable<?> beans) {
-		delegate.updateBeans(beans);
-		invalidateEverything();
+		bulkWrite(() -> delegate.updateBeans(beans));
 	}
 
 	@Override
 	public void saveBeans(Iterable<?> beans) {
-		delegate.saveBeans(beans);
-		invalidateEverything();
+		bulkWrite(() -> delegate.saveBeans(beans));
 	}
 
 	@Override

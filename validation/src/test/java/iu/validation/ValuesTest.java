@@ -146,6 +146,9 @@ public class ValuesTest {
 		// to the decimal 0.1 rather than to its exact binary expansion
 		assertEquals(0, Values.number(0.1d).compareTo(new BigDecimal("0.1")));
 		assertEquals(0, Values.number(0.5f).compareTo(new BigDecimal("0.5")));
+		// Float.toString, not widening to double: 0.1f is 0.1, not 0.10000000149011612
+		assertEquals(0, Values.number(0.1f).compareTo(new BigDecimal("0.1")));
+		assertEquals(0, Values.number(1.1f).compareTo(new BigDecimal("1.1")));
 	}
 
 	@Test

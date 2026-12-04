@@ -9,6 +9,12 @@ permissions:
 
 jobs:
   clean-site:
+    # branches and tags share docs/<name>: clean only refs that publish there, so
+    # deleting a branch named like a release tag leaves that release's docs alone
+    if: >-
+      ( github.event.ref_type == 'branch'
+        && ( startsWith(github.event.ref, 'develop') || startsWith(github.event.ref, 'feature/') ) )
+      || ( github.event.ref_type == 'tag' && startsWith(github.event.ref, 'v') )
     runs-on: [ Linux ]
     permissions:
       contents: write
@@ -29,7 +35,7 @@ jobs:
         run: |
           ref="$REF"
           pwd
-          ls -ld . docs "docs/$ref"
+          ls -ld . docs "docs/$ref" || true
           git config --global --add safe.directory "$PWD"
           if [ -d "docs/$ref" ]
           then

@@ -128,9 +128,16 @@ public class IuSqlBuilderImpl implements IuSqlBuilder {
 	 * property, by an {@link Integer} for a {@code long} key, by a URI's text, and
 	 * so on. Each parameter is resolved to its column, converted to the member's
 	 * type as a value read from the database would be, and prepared for binding as
-	 * {@link #getForSql(Object, String)} prepares it. Trailing blanks are dropped
-	 * from a value bound to a column declared fixed-width {@code CHAR}, which pads
-	 * what it stores.
+	 * {@link #getForSql(Object, String)} prepares it.
+	 * </p>
+	 *
+	 * <p>
+	 * Text bound to a column declared fixed-width {@code CHAR} has a canonical form
+	 * only when it fills the declared width. The column pads shorter text with
+	 * blanks, and whether a shorter value matches the padded one depends on the
+	 * database and on how the value is bound, so neither a load nor a write by
+	 * such a value can be said to name the row; dropping or adding blanks here
+	 * would change what is bound.
 	 * </p>
 	 *
 	 * <p>
@@ -198,11 +205,16 @@ public class IuSqlBuilderImpl implements IuSqlBuilder {
 		if (!sameBinding(column.normalizeArgument(value), canonical))
 			return null;
 
-		if (canonical instanceof String text //
-				&& fixedChar(column))
-			return text.stripTrailing();
-		else
-			return canonical;
+		// whether text shorter than a fixed-width column matches the blanks the
+		// column pads it with is the database's to decide, so such text names no
+		// row this layer can identify; text filling the width is stored as bound
+		if (canonical instanceof String text) {
+			final var width = fixedCharWidth(column);
+			if (width > 0 //
+					&& text.codePointCount(0, text.length()) != width)
+				return null;
+		}
+		return canonical;
 	}
 
 	/**
@@ -235,19 +247,28 @@ public class IuSqlBuilderImpl implements IuSqlBuilder {
 	}
 
 	/**
-	 * Determines whether a column is declared as fixed-width character data, which
+	 * Reads the width of a column declared as fixed-width character data, which
 	 * the database pads with trailing blanks.
 	 *
 	 * @param column column
-	 * @return true when the column definition is {@code CHAR},
-	 *         {@code CHARACTER}, {@code NCHAR}, or one of those with a length
+	 * @return declared length when the column definition is {@code CHAR},
+	 *         {@code CHARACTER} or {@code NCHAR} with a length; 1 for one of those
+	 *         without a length; 0 for any other column
 	 */
-	static boolean fixedChar(ColumnMetaData column) {
-		return column.column != null //
-				&& FIXED_CHAR.matcher(column.column.columnDefinition().trim().toUpperCase(Locale.ROOT)).matches();
+	static int fixedCharWidth(ColumnMetaData column) {
+		if (column.column == null)
+			return 0;
+
+		final var matcher = FIXED_CHAR.matcher(column.column.columnDefinition().trim().toUpperCase(Locale.ROOT));
+		if (!matcher.matches())
+			return 0;
+
+		final var width = matcher.group(1);
+		return width == null ? 1 : Integer.parseInt(width);
 	}
 
-	private static final Pattern FIXED_CHAR = Pattern.compile("N?CHAR(ACTER)?(\\s*\\(\\s*\\d+\\s*\\))?");
+	private static final Pattern FIXED_CHAR = Pattern
+			.compile("N?CHAR(?:ACTER)?(?:\\s*\\(\\s*(\\d{1,9})\\s*\\))?");
 
 	@Override
 	public Iterable<String> getBeanKeyCriteria(Class<?> entityClass, Map<String, ?> properties) {

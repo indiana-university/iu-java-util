@@ -49,12 +49,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.logging.Handler;
@@ -2184,6 +2186,95 @@ public class IuRefreshableCacheTest {
 			// the same invalidation does not abandon the replacement once it is cached
 			assertEquals("read/2", cache.apply("read"));
 			assertEquals(2, calls.get());
+		}
+	}
+
+	@Test
+	public void testCancellationThrownByTheRefreshFunctionIsNotMistakenForSupersession() throws Throwable {
+		final var calls = new AtomicInteger();
+		final var inner = new CancellationException("inner");
+		try (final var cache = cache(config(Duration.ofMinutes(5L), Duration.ofMinutes(30L)), key -> {
+			calls.incrementAndGet();
+			throw inner;
+		})) {
+			// the call ran to completion and failed: its own failure is surfaced, not
+			// retried as though the invocation had been superseded
+			assertSame(inner, assertThrows(CancellationException.class, () -> cache.apply("k")));
+			assertEquals(1, calls.get());
+		}
+	}
+
+	@Test
+	public void testSupersededFirstLoadRetriedUncachedIsBoundedByTheFirstCallTtl() throws Throwable {
+		final var waiterName = "superseded-waiter";
+		final var waiterConfigReads = new AtomicInteger();
+		final var waiterHintReads = new AtomicInteger();
+		final var started = new CountDownLatch(1);
+		final var release = new CountDownLatch(1);
+		try (final var cache = new IuRefreshableCache<String, String>(() -> {
+			// the waiter's first lookup reads a short call TTL; every later read, its
+			// own retry included, reads one far longer
+			final var first = Thread.currentThread().getName().equals(waiterName)
+					&& waiterConfigReads.getAndIncrement() == 0;
+			return config(Duration.ofMinutes(5L), Duration.ofMinutes(30L),
+					first ? Duration.ofMillis(500L) : Duration.ofSeconds(30L), 4);
+		}, key -> {
+			started.countDown();
+			release.await(30L, TimeUnit.SECONDS);
+			return "direct";
+		}, key -> Thread.currentThread().getName().equals(waiterName) && waiterHintReads.getAndIncrement() > 0
+				// the retry skips the cache, so it waits on an uncached call
+				? null
+				: IuRefreshableCacheHint.useDefaults())) {
+
+			final var outcome = new AtomicReference<Object>();
+			final var waiter = new Thread(() -> {
+				try {
+					outcome.set(cache.apply("k"));
+				} catch (Throwable e) {
+					outcome.set(e);
+				}
+			}, waiterName);
+			final var begin = System.nanoTime();
+			waiter.start();
+			assertTrue(started.await(5L, TimeUnit.SECONDS));
+			awaitParked(List.of(waiter));
+
+			// supersedes the first load; the waiter's retry runs uncached
+			assertTrue(cache.publish("k", "published", cache.mark()));
+			waiter.join(10000L);
+			final var elapsed = Duration.ofNanos(System.nanoTime() - begin);
+			release.countDown();
+
+			assertInstanceOf(TimeoutException.class, outcome.get());
+			assertTrue(elapsed.compareTo(Duration.ofSeconds(5L)) < 0, () -> "waited " + elapsed);
+		}
+	}
+
+	@Test
+	public void testClearAllRetainsAnInvalidationThatFollowsIt() throws Throwable {
+		try (final var cache = cache(config(Duration.ofMinutes(5L), Duration.ofMinutes(30L)), key -> key)) {
+			final var queue = hintQueue(cache);
+			final var f = IuRefreshableCache.class.getDeclaredField("eventSeq");
+			f.setAccessible(true);
+			final var eventSeq = (AtomicLong) f.get(cache);
+
+			final IuRefreshableCacheHint<String, String> hint = new IuRefreshableCacheHint<>() {
+				@Override
+				public boolean shouldClear(String candidate) {
+					return candidate.equals("target");
+				}
+			};
+			cache.invalidate(hint);
+			eventSeq.incrementAndGet();
+			cache.invalidate(hint);
+			assertEquals(2, queue.size());
+
+			// the clear claims position 2, as though the second event (position 3) had
+			// been raised concurrently with it, after the clear but before its drain
+			eventSeq.set(1L);
+			cache.invalidate(IuRefreshableCacheHint.clearAll());
+			assertEquals(1, queue.size(), "clear-all discarded an invalidation that follows it");
 		}
 	}
 }

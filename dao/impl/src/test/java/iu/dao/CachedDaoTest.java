@@ -297,6 +297,12 @@ public class CachedDaoTest {
 		@Override
 		public void updateBeans(Iterable<?> beans) {
 			writes.add("updateBeans");
+
+			// as IuDao documents: rows written before a failure stay written
+			for (final var bean : beans) {
+				store(bean);
+				fail();
+			}
 		}
 
 		@Override
@@ -1474,6 +1480,57 @@ public class CachedDaoTest {
 		// the delegate evicts what a bulk write changed on its own, so this layer
 		// invalidates only its own cache rather than clearing the delegate again
 		assertEquals(List.of("insertBeans", "updateBeans", "saveBeans"), delegate.writes);
+	}
+
+	@Test
+	public void testAFailedBulkWriteDiscardsEverythingAtOnce() {
+		delegate.rows.put("a", new Bean("a", "one"));
+		assertEquals("a=one", dao.loadBean(Bean.class, id("a")).toString());
+
+		delegate.failure = new IllegalStateException("failed");
+		transaction.beginTransaction();
+		final var beans = List.of(new Bean("a", "two"), new Bean("b", "three"));
+		assertThrows(IllegalStateException.class, () -> dao.updateBeans(beans));
+		assertTrue(transaction.synchronizations.isEmpty(), "a failed bulk write was buffered for commit");
+		transaction.complete(Status.STATUS_COMMITTED);
+		delegate.failure = null;
+
+		// the first row was written before the failure, and is read again
+		assertEquals("a=two", dao.loadBean(Bean.class, id("a")).toString());
+		assertEquals(2, delegate.loads.get(), "a failed bulk write left the stale row cached");
+	}
+
+	@Test
+	public void testATransactionalWriteOutranksRowsReadElsewhereBeforeItCommits() {
+		final var one = new Bean("a", "one");
+		delegate.rows.put("a", one);
+
+		transaction.beginTransaction();
+		final var updated = new Bean("a", "two");
+		final var inserted = new Bean("c", "new");
+		dao.saveBean(updated);
+		dao.saveBean(inserted);
+
+		// a reader outside the transaction still sees the committed state, and
+		// caches it after an unrelated write has advanced the sequence
+		delegate.rows.put("a", one);
+		delegate.rows.remove("c");
+		transaction.status = Status.STATUS_NO_TRANSACTION;
+		dao.saveBean(new Bean("b", "unrelated"));
+		assertEquals("a=one", dao.loadBean(Bean.class, id("a")).toString());
+		assertThrows(EntityNotFoundException.class, () -> dao.loadBean(Bean.class, id("c")));
+		assertEquals(2, delegate.loads.get());
+
+		// commit
+		transaction.status = Status.STATUS_ACTIVE;
+		delegate.rows.put("a", updated);
+		delegate.rows.put("c", inserted);
+		transaction.complete(Status.STATUS_COMMITTED);
+
+		// the republications outrank what was read before the commit
+		assertEquals(updated, dao.loadBean(Bean.class, id("a")));
+		assertEquals(inserted, dao.loadBean(Bean.class, id("c")));
+		assertEquals(2, delegate.loads.get(), "a committed write was not republished");
 	}
 
 	@Test

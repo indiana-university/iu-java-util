@@ -47,6 +47,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -193,6 +194,11 @@ public final class Vault implements IuVault {
 		return IuRuntimeEnvironment.envOptional(name, textToValueFunction);
 	}
 
+	/**
+	 * How long a login request waits for the login endpoint to respond.
+	 */
+	static final Duration LOGIN_TIMEOUT = Duration.ofSeconds(30L);
+
 	private final URI endpoint;
 	private final String[] secretNames;
 	private final URI loginEndpoint;
@@ -206,8 +212,9 @@ public final class Vault implements IuVault {
 	// guards token and tokenExpires: the expiry check, the login replacing an
 	// expired token, and the read of the token a request sends happen under one
 	// lock, so concurrent requests neither see a token nulled between check and use
-	// nor each log in separately
-	private final Object tokenLock = new Object();
+	// nor each log in separately; the login is bounded by LOGIN_TIMEOUT so the
+	// lock is always released, and waiters acquire it interruptibly
+	private final ReentrantLock tokenLock = new ReentrantLock();
 	private String token;
 	private Instant tokenExpires;
 
@@ -439,6 +446,7 @@ public final class Vault implements IuVault {
 	}
 
 	private void approle(HttpRequest.Builder requestBuilder) {
+		requestBuilder.timeout(LOGIN_TIMEOUT);
 		final var payload = IuJson.object();
 		payload.add("role_id", roleInfo);
 		payload.add("secret_id", tokenInfo);
@@ -447,6 +455,7 @@ public final class Vault implements IuVault {
 	}
 
 	private void kubeauth(HttpRequest.Builder requestBuilder) {
+		requestBuilder.timeout(LOGIN_TIMEOUT);
 		final String jwt = IuException.unchecked(() -> Files.readString(Path.of(tokenInfo), StandardCharsets.UTF_8));
 		LOG.fine(roleInfo + " jwt length " + jwt.length());
 		final var payload = IuJson.object();
@@ -466,13 +475,20 @@ public final class Vault implements IuVault {
 	 *
 	 * <p>
 	 * Thread-safe: concurrent callers wait for a login in progress and send the
-	 * token it obtains, rather than each logging in.
+	 * token it obtains, rather than each logging in. A login request times out
+	 * after {@link #LOGIN_TIMEOUT}, so a login endpoint that never responds holds
+	 * up other callers no longer than that, and a caller waiting for a login in
+	 * progress may be interrupted, failing without a token.
 	 * </p>
 	 *
 	 * @return Vault token
+	 * @throws IllegalStateException if interrupted while waiting for a login in
+	 *                               progress, with the
+	 *                               {@link InterruptedException} as its cause
 	 */
 	String token() {
-		synchronized (tokenLock) {
+		IuException.unchecked(tokenLock::lockInterruptibly);
+		try {
 			if (tokenExpires != null //
 					&& Instant.now().isAfter(tokenExpires))
 				token = null;
@@ -495,6 +511,8 @@ public final class Vault implements IuVault {
 			}
 
 			return token;
+		} finally {
+			tokenLock.unlock();
 		}
 	}
 

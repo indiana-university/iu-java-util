@@ -39,6 +39,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import edu.iu.type.DefaultInterceptor;
+import edu.iu.type.IuType;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import jakarta.annotation.Resource;
@@ -613,6 +614,7 @@ public class InterceptorSupport {
 		public static final AtomicInteger initialized = new AtomicInteger();
 		public static final AtomicInteger destroyed = new AtomicInteger();
 		public static final List<Object> intercepted = Collections.synchronizedList(new ArrayList<>());
+		public static volatile boolean fail;
 
 		public static void reset() {
 			entered = new CountDownLatch(1);
@@ -620,6 +622,7 @@ public class InterceptorSupport {
 			initialized.set(0);
 			destroyed.set(0);
 			intercepted.clear();
+			fail = false;
 		}
 
 		@PostConstruct
@@ -627,6 +630,8 @@ public class InterceptorSupport {
 			if (initialized.incrementAndGet() == 1) {
 				entered.countDown();
 				release.await(10, TimeUnit.SECONDS);
+				if (fail)
+					throw new IllegalStateException("gated failure");
 			}
 		}
 
@@ -658,6 +663,144 @@ public class InterceptorSupport {
 		@AroundInvoke
 		public Object around(InvocationContext ctx) throws Exception {
 			return ctx.proceed();
+		}
+	}
+
+	// @PostConstruct calls a method on the target it intercepts, so its own
+	// creation is circular
+	public static class Reentrant {
+		public static volatile UsesReentrant target;
+		public static final AtomicInteger initialized = new AtomicInteger();
+
+		@PostConstruct
+		void init() throws Exception {
+			initialized.incrementAndGet();
+			IuType.of(UsesReentrant.class).method("value").exec(target);
+		}
+
+		@AroundInvoke
+		public Object around(InvocationContext ctx) throws Exception {
+			return ctx.proceed();
+		}
+	}
+
+	@Interceptors(Reentrant.class)
+	public static class UsesReentrant {
+		public String value() {
+			return "value";
+		}
+	}
+
+	// @PostConstruct calls a method on the same target intercepted by another
+	// interceptor class, which is not circular
+	public static class NestedOuter {
+		public static volatile UsesNested target;
+
+		@PostConstruct
+		void init() throws Exception {
+			LOG.add("outer init " + IuType.of(UsesNested.class).method("inner").exec(target));
+		}
+
+		@AroundInvoke
+		public Object around(InvocationContext ctx) throws Exception {
+			LOG.add("outer " + ctx.getMethod().getName());
+			return ctx.proceed();
+		}
+
+		@PreDestroy
+		void destroy() {
+			LOG.add("outer destroyed");
+		}
+	}
+
+	public static class NestedInner {
+		@PostConstruct
+		void init() {
+			LOG.add("inner init");
+		}
+
+		@AroundInvoke
+		public Object around(InvocationContext ctx) throws Exception {
+			LOG.add("inner " + ctx.getMethod().getName());
+			return ctx.proceed();
+		}
+
+		@PreDestroy
+		void destroy() {
+			LOG.add("inner destroyed");
+		}
+	}
+
+	public static class UsesNested {
+		@Interceptors(NestedOuter.class)
+		public String outer() {
+			return "outer";
+		}
+
+		@Interceptors(NestedInner.class)
+		public String inner() {
+			return "inner";
+		}
+	}
+
+	// while one thread initializes CrossA for a UsesCrossA, and another CrossB for
+	// a UsesCrossB, each calls the other's target, so each waits for the other
+	public static class Cross {
+		public static volatile boolean cross;
+		public static volatile CountDownLatch aEntered = new CountDownLatch(1);
+		public static volatile CountDownLatch bEntered = new CountDownLatch(1);
+		public static volatile UsesCrossA a;
+		public static volatile UsesCrossB b;
+
+		public static void reset() {
+			cross = true;
+			aEntered = new CountDownLatch(1);
+			bEntered = new CountDownLatch(1);
+			a = new UsesCrossA();
+			b = new UsesCrossB();
+		}
+
+		@AroundInvoke
+		public Object around(InvocationContext ctx) throws Exception {
+			return ctx.proceed();
+		}
+	}
+
+	public static class CrossA extends Cross {
+		@PostConstruct
+		void init() throws Exception {
+			if (cross) {
+				aEntered.countDown();
+				if (!bEntered.await(10, TimeUnit.SECONDS))
+					throw new IllegalStateException("timed out");
+				IuType.of(UsesCrossB.class).method("value").exec(b);
+			}
+		}
+	}
+
+	public static class CrossB extends Cross {
+		@PostConstruct
+		void init() throws Exception {
+			if (cross) {
+				bEntered.countDown();
+				if (!aEntered.await(10, TimeUnit.SECONDS))
+					throw new IllegalStateException("timed out");
+				IuType.of(UsesCrossA.class).method("value").exec(a);
+			}
+		}
+	}
+
+	@Interceptors(CrossA.class)
+	public static class UsesCrossA {
+		public String value() {
+			return "a";
+		}
+	}
+
+	@Interceptors(CrossB.class)
+	public static class UsesCrossB {
+		public String value() {
+			return "b";
 		}
 	}
 

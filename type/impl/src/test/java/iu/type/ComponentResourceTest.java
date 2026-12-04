@@ -36,6 +36,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -60,6 +61,7 @@ import edu.iu.type.testresources.AnInterface;
 import edu.iu.type.testresources.AnInterfaceImpl;
 import edu.iu.type.testresources.AnInterfaceSerializableImpl;
 import edu.iu.type.testresources.ApplicationResource;
+import edu.iu.type.testresources.InterceptorSupport;
 import edu.iu.type.testresources.LifecycleSupport;
 import edu.iu.type.testresources.CreateProxyInterface;
 import edu.iu.type.testresources.CreateProxyInvocationHandler;
@@ -333,6 +335,55 @@ public class ComponentResourceTest extends IuTypeTestCase {
 			res.preDestroy();
 		}
 		verify(m).invoke(i);
+	}
+
+	@Test
+	public void testPreDestroyReleasesInterceptors() throws Exception {
+		InterceptorSupport.LOG.clear();
+		final var i = new InterceptorSupport.UsesInitialized();
+		final var res = new ComponentResource<>(false, true, 0, IdGenerator.generateId(),
+				TypeFactory.resolveRawClass(InterceptorSupport.UsesInitialized.class), () -> i);
+		try {
+			assertEquals("value", IuType.of(InterceptorSupport.UsesInitialized.class).method("value").exec(i));
+			assertFalse(InterceptorInstances.of(i).isEmpty());
+
+			InterceptorSupport.LOG.clear();
+			res.preDestroy();
+			assertEquals(List.of("interceptor destroyed"), InterceptorSupport.LOG);
+			assertTrue(InterceptorInstances.of(i).isEmpty());
+			assertNull(InterceptorInstances.release(i));
+		} finally {
+			InterceptorSupport.LOG.clear();
+		}
+	}
+
+	@Test
+	public void testPreDestroyInterceptorFails() throws Exception {
+		final var i = new InterceptorSupport.DestroyFails();
+		final var res = new ComponentResource<>(false, true, 0, IdGenerator.generateId(),
+				TypeFactory.resolveRawClass(InterceptorSupport.DestroyFails.class), () -> i);
+		assertEquals("value", IuType.of(InterceptorSupport.DestroyFails.class).method("value").exec(i));
+
+		final var e = assertThrows(IllegalStateException.class, res::preDestroy);
+		assertEquals("failed on destroy", e.getMessage());
+		assertTrue(InterceptorInstances.of(i).isEmpty());
+		assertNull(InterceptorInstances.release(i));
+	}
+
+	@Test
+	public void testPreDestroyTargetAndInterceptorFail() throws Exception {
+		final var i = new InterceptorSupport.DestroyFailsBoth();
+		final var res = new ComponentResource<>(false, true, 0, IdGenerator.generateId(),
+				TypeFactory.resolveRawClass(InterceptorSupport.DestroyFailsBoth.class), () -> i);
+		assertEquals("value", IuType.of(InterceptorSupport.DestroyFailsBoth.class).method("value").exec(i));
+
+		IuTestLogger.allow(ComponentResource.class.getName(), Level.CONFIG);
+		final var e = assertThrows(IllegalStateException.class, res::preDestroy);
+		assertEquals("target failed on destroy", e.getMessage());
+		assertEquals(1, e.getSuppressed().length);
+		assertEquals("failed on destroy", e.getSuppressed()[0].getMessage());
+		assertTrue(InterceptorInstances.of(i).isEmpty());
+		assertNull(InterceptorInstances.release(i));
 	}
 
 	@Test

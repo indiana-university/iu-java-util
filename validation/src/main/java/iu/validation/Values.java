@@ -112,10 +112,11 @@ final class Values {
 	 * Adapts a value to an exactly comparable number.
 	 * 
 	 * <p>
-	 * {@code float} and {@code double} are converted through
-	 * {@link BigDecimal#valueOf(double)}, so a bound comparison sees the shortest
-	 * decimal that round-trips the binary value rather than its exact binary
-	 * expansion.
+	 * {@code float} and {@code double} are each converted through the shortest
+	 * decimal that round-trips the binary value in its own type &mdash;
+	 * {@link Float#toString(float)} and {@link BigDecimal#valueOf(double)} &mdash;
+	 * so a bound comparison sees {@code 0.1f} as {@code 0.1} rather than its exact
+	 * binary expansion or that of the {@code double} it widens to.
 	 * </p>
 	 *
 	 * <p>
@@ -140,12 +141,10 @@ final class Values {
 			return bigDecimal;
 		if (value instanceof BigInteger bigInteger)
 			return new BigDecimal(bigInteger);
-		if (value instanceof Double || value instanceof Float) {
-			final var binary = ((Number) value).doubleValue();
-			if (!Double.isFinite(binary))
-				return null;
-			return BigDecimal.valueOf(binary);
-		}
+		if (value instanceof Float binary)
+			return Float.isFinite(binary) ? new BigDecimal(Float.toString(binary)) : null;
+		if (value instanceof Double binary)
+			return Double.isFinite(binary) ? BigDecimal.valueOf(binary) : null;
 		if (value instanceof Number number)
 			return BigDecimal.valueOf(number.longValue());
 		if (value instanceof CharSequence charSequence)

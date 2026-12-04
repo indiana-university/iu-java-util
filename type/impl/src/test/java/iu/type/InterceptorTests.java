@@ -44,6 +44,7 @@ import static org.mockito.Mockito.when;
 
 import java.lang.ref.Reference;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
@@ -63,6 +64,7 @@ import edu.iu.type.testresources.InterceptorSupport.ChecksParameters;
 import edu.iu.type.testresources.InterceptorSupport.ClassLoaderDefaultRecording;
 import edu.iu.type.testresources.InterceptorSupport.ConstructBlocked;
 import edu.iu.type.testresources.InterceptorSupport.Constructed;
+import edu.iu.type.testresources.InterceptorSupport.Cross;
 import edu.iu.type.testresources.InterceptorSupport.ConstructedByObject;
 import edu.iu.type.testresources.InterceptorSupport.ContainerDefaultRecording;
 import edu.iu.type.testresources.InterceptorSupport.DefaultRecording;
@@ -73,20 +75,24 @@ import edu.iu.type.testresources.InterceptorSupport.ExcludesDefaultsOnMethod;
 import edu.iu.type.testresources.InterceptorSupport.FailsInInterceptor;
 import edu.iu.type.testresources.InterceptorSupport.Gated;
 import edu.iu.type.testresources.InterceptorSupport.InterceptedResource;
+import edu.iu.type.testresources.InterceptorSupport.NestedOuter;
 import edu.iu.type.testresources.InterceptorSupport.OnClass;
 import edu.iu.type.testresources.InterceptorSupport.OnMethod;
 import edu.iu.type.testresources.InterceptorSupport.OnSelf;
 import edu.iu.type.testresources.InterceptorSupport.Ordered;
 import edu.iu.type.testresources.InterceptorSupport.Plain;
+import edu.iu.type.testresources.InterceptorSupport.Reentrant;
 import edu.iu.type.testresources.InterceptorSupport.SharesData;
 import edu.iu.type.testresources.InterceptorSupport.UsesFailsOnInit;
 import edu.iu.type.testresources.InterceptorSupport.UsesGated;
 import edu.iu.type.testresources.InterceptorSupport.UsesInitialized;
 import edu.iu.type.testresources.InterceptorSupport.UsesInterceptsPostConstruct;
 import edu.iu.type.testresources.InterceptorSupport.UsesInterceptsPreDestroy;
+import edu.iu.type.testresources.InterceptorSupport.UsesNested;
 import edu.iu.type.testresources.InterceptorSupport.UsesNoParameter;
 import edu.iu.type.testresources.InterceptorSupport.UsesOverriding;
 import edu.iu.type.testresources.InterceptorSupport.UsesPrivateSub;
+import edu.iu.type.testresources.InterceptorSupport.UsesReentrant;
 import edu.iu.type.testresources.InterceptorSupport.UsesStatic;
 import edu.iu.type.testresources.InterceptorSupport.UsesTwo;
 import edu.iu.type.testresources.InterceptorSupport.UsesVoid;
@@ -254,8 +260,135 @@ public class InterceptorTests {
 		assertEquals(1, Gated.destroyed.get());
 	}
 
+	@Test
+	public void testConcurrentCreationFailureIsPropagatedAndRetried() throws Exception {
+		Gated.reset();
+		Gated.fail = true;
+		final var target = new UsesGated();
+		final var first = new FutureTask<>(() -> exec(target, "value"));
+		final var second = new FutureTask<>(() -> exec(target, "value"));
+		final var firstThread = new Thread(first);
+		final var secondThread = new Thread(second);
+		try {
+			firstThread.start();
+			assertTrue(Gated.entered.await(10, TimeUnit.SECONDS));
+
+			secondThread.start();
+			final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+			while (!isWaitingToCreate(secondThread)) {
+				assertTrue(System.nanoTime() < deadline, "second call didn't wait");
+				Thread.sleep(1);
+			}
+		} finally {
+			Gated.release.countDown();
+		}
+
+		final var firstFailure = assertThrows(ExecutionException.class, () -> first.get(10, TimeUnit.SECONDS))
+				.getCause();
+		assertInstanceOf(IllegalStateException.class, firstFailure);
+		assertEquals("gated failure", firstFailure.getMessage());
+
+		final var secondFailure = assertThrows(ExecutionException.class, () -> second.get(10, TimeUnit.SECONDS))
+				.getCause();
+		assertInstanceOf(IllegalStateException.class, secondFailure);
+		assertEquals("Interceptor initialization failed in another thread: " + Gated.class.getName() + " for "
+				+ UsesGated.class.getName(), secondFailure.getMessage());
+		assertSame(firstFailure, secondFailure.getCause());
+		assertEquals(1, Gated.initialized.get());
+		assertTrue(InterceptorInstances.of(target).isEmpty());
+
+		// a failed creation is unclaimed, so a later call retries it
+		Gated.fail = false;
+		assertEquals("value", exec(target, "value"));
+		assertEquals(2, Gated.initialized.get());
+		destroy(target);
+		assertEquals(1, Gated.destroyed.get());
+	}
+
+	@Test
+	public void testCircularInterceptorInitialization() throws Exception {
+		Reentrant.initialized.set(0);
+		final var target = new UsesReentrant();
+		Reentrant.target = target;
+		try {
+			final var e = assertThrows(IllegalStateException.class, () -> exec(target, "value"));
+			assertEquals("Circular interceptor initialization: " + Reentrant.class.getName() + " for "
+					+ UsesReentrant.class.getName(), e.getMessage());
+
+			// initialized once, and not published, so never destroyed
+			assertEquals(1, Reentrant.initialized.get());
+			assertTrue(InterceptorInstances.of(target).isEmpty());
+			assertNull(InterceptorInstances.release(target));
+		} finally {
+			Reentrant.target = null;
+		}
+	}
+
+	@Test
+	public void testNestedInterceptorInitialization() throws Exception {
+		final var target = new UsesNested();
+		NestedOuter.target = target;
+		try {
+			assertEquals("outer", exec(target, "outer"));
+			assertEquals(List.of("inner init", "inner inner", "outer init inner", "outer outer"),
+					InterceptorSupport.LOG);
+			assertEquals("inner", exec(target, "inner"));
+
+			InterceptorSupport.LOG.clear();
+			destroy(target);
+			assertEquals(2, InterceptorSupport.LOG.size());
+			assertTrue(InterceptorSupport.LOG.containsAll(List.of("outer destroyed", "inner destroyed")));
+		} finally {
+			NestedOuter.target = null;
+		}
+	}
+
+	@Test
+	public void testCircularInterceptorInitializationAcrossThreads() throws Exception {
+		Cross.reset();
+		final var a = Cross.a;
+		final var b = Cross.b;
+		final var first = new FutureTask<>(() -> exec(a, "value"));
+		final var second = new FutureTask<>(() -> exec(b, "value"));
+		new Thread(first).start();
+		new Thread(second).start();
+
+		// one call detects the cycle; the other fails waiting for it
+		final var firstFailure = assertThrows(ExecutionException.class, () -> first.get(10, TimeUnit.SECONDS))
+				.getCause();
+		final var secondFailure = assertThrows(ExecutionException.class, () -> second.get(10, TimeUnit.SECONDS))
+				.getCause();
+		final Throwable circular;
+		final Throwable waited;
+		if (isCircular(firstFailure)) {
+			circular = firstFailure;
+			waited = secondFailure;
+		} else {
+			circular = secondFailure;
+			waited = firstFailure;
+		}
+		assertInstanceOf(IllegalStateException.class, circular);
+		assertTrue(circular.getMessage().startsWith("Circular interceptor initialization: "), circular::getMessage);
+		assertInstanceOf(IllegalStateException.class, waited);
+		assertTrue(waited.getMessage().startsWith("Interceptor initialization failed in another thread: "),
+				waited::getMessage);
+		assertSame(circular, waited.getCause());
+		assertTrue(InterceptorInstances.of(a).isEmpty());
+		assertTrue(InterceptorInstances.of(b).isEmpty());
+
+		Cross.cross = false;
+		assertEquals("a", exec(a, "value"));
+		assertEquals("b", exec(b, "value"));
+		destroy(a);
+		destroy(b);
+	}
+
+	private static boolean isCircular(Throwable e) {
+		return e.getMessage().startsWith("Circular interceptor initialization: ");
+	}
+
 	private static boolean isWaitingToCreate(Thread thread) {
-		if (thread.getState() != Thread.State.BLOCKED)
+		if (thread.getState() != Thread.State.WAITING)
 			return false;
 		for (final var frame : thread.getStackTrace())
 			if (frame.getClassName().equals(InterceptorChain.class.getName()) && frame.getMethodName().equals("create"))
