@@ -37,7 +37,6 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -93,17 +92,27 @@ class SamlResponseValidator {
 	 * Constructor
 	 * 
 	 * @param postUri     HTTP POST binding URI
-	 * @param entityId    IDP entity ID
+	 * @param entityId    entity ID of the IDP that issued the response; must be
+	 *                    one of the configured IDP entity IDs, and every
+	 *                    assertion must name it as issuer
 	 * @param sessionId   expected session ID
 	 * @param remoteAddr  remote address
 	 * @param config      supplies {@link IuSamlServiceProviderMetadata}
 	 * @param trustEngine trust engine for verifying response and assertion
-	 *                    signatures
+	 *                    signatures, with keys published by entityId
+	 * @throws NullPointerException     if entityId is null
+	 * @throws IllegalArgumentException if entityId is not a configured IDP
 	 */
 	SamlResponseValidator(URI postUri, String entityId, String sessionId, InetAddress remoteAddr,
 			IuSamlServiceProviderMetadata config, ExplicitKeySignatureTrustEngine trustEngine) {
 		this.config = config;
 		this.trustEngine = trustEngine;
+
+		// trustEngine holds only the keys entityId publishes, so it must be a
+		// configured IdP, and every assertion must be issued by the same entity
+		IuObject.require(Objects.requireNonNull(entityId, "Missing IDP entity ID"),
+				id -> IuIterable.contains(config.getIdentityProviderEntityIds(), id),
+				"IDP entity ID is not a configured identity provider");
 
 		signatureProfileValidator = new SAMLSignatureProfileValidator();
 
@@ -112,7 +121,7 @@ class SamlResponseValidator {
 				new IuSubjectConfirmationValidator(allowedRange, config.isFailOnAddressMismatch()));
 
 		staticParameters = createStaticParameters(config.getServiceProviderEntityId(), sessionId, postUri,
-				remoteAddr, config.getIdentityProviderEntityIds());
+				remoteAddr, entityId);
 
 		decrypter = getDecrypter(config.getIdentity());
 
@@ -144,19 +153,20 @@ class SamlResponseValidator {
 	 * @param sessionId    expected session ID
 	 * @param postUri      HTTP POST binding URI
 	 * @param remoteAddr   remote address
-	 * @param validIssuers valid IDP entity IDs
+	 * @param issuer       IDP entity ID that issued the response; every
+	 *                     assertion must name the same issuer, since the
+	 *                     response signature from that entity is what vouches
+	 *                     for assertions that aren't signed independently
 	 * @return static validation parameters
 	 */
 	static Map<String, Object> createStaticParameters(String spEntityId, String sessionId, URI postUri,
-			InetAddress remoteAddr, Iterable<String> validIssuers) {
-		final Set<String> issuers = new LinkedHashSet<>();
-		validIssuers.forEach(issuers::add);
+			InetAddress remoteAddr, String issuer) {
 		final Map<String, Object> staticParams = new LinkedHashMap<>();
 		staticParams.put(SAML2AssertionValidationParameters.COND_VALID_AUDIENCES, Set.of(spEntityId));
 		staticParams.put(SAML2AssertionValidationParameters.SC_VALID_IN_RESPONSE_TO, sessionId);
 		staticParams.put(SAML2AssertionValidationParameters.SC_VALID_RECIPIENTS, Set.of(postUri.toString()));
 		staticParams.put(SAML2AssertionValidationParameters.SC_VALID_ADDRESSES, Set.of(remoteAddr));
-		staticParams.put(SAML2AssertionValidationParameters.VALID_ISSUERS, issuers);
+		staticParams.put(SAML2AssertionValidationParameters.VALID_ISSUERS, Set.of(issuer));
 		staticParams.put(SAML2AssertionValidationParameters.SIGNATURE_REQUIRED, false);
 		return Collections.unmodifiableMap(staticParams);
 	}

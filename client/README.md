@@ -75,7 +75,9 @@ A null property, or an empty optional, is omitted unless nulls are included or t
 | `Date`, `Instant` | ISO date and time in UTC, such as `2026-09-27T12:34:00Z`; a `Date` at midnight UTC as a date, such as `2026-09-27Z` |
 | `Calendar`, `GregorianCalendar` | ISO date and time in its own zone; at midnight, as a date with its offset |
 | `LocalDate`, `LocalTime`, `LocalDateTime`, `OffsetTime`, `OffsetDateTime`, `ZonedDateTime` | by the ISO formatter for the type, seconds included |
-| `Duration`, `Period`, `ZoneId`, `ZoneOffset`, `TimeZone`, `URI`, `URL`, `UUID`, `Pattern` | string |
+| `Duration`, `Period`, `ZoneId`, `ZoneOffset`, `URI`, `URL`, `UUID`, `Pattern` | string |
+| `TimeZone` | string by ID; reads with the full rules of the zone, daylight saving time included |
+| `SimpleTimeZone` | string by ID; only a fixed-offset zone, such as `UTC` or `+05:30`, since its rules can't be derived from a zone whose offset changes: reading a zone ID like `America/New_York`, or writing a zone whose ID doesn't carry its rules, fails |
 | `Optional`, `OptionalInt`, `OptionalLong`, `OptionalDouble` | the value, or null |
 | arrays, `Collection`, `List`, `Set`, `Queue`, `Deque`, `Iterable`, `Iterator`, `Enumeration`, `Stream`, `EnumSet` | array |
 | `Map`, `EnumMap`, `Properties` | object; keys by the key type's text |
@@ -218,7 +220,7 @@ The IU conversions adopt JSON-B's defaults in 7.1. Each change can be restored p
 | `LocalTime`, `LocalDateTime`, `OffsetTime`, `OffsetDateTime`, `ZonedDateTime` | ISO formatter: seconds always, fraction digits as needed | `toString()` | `isLegacyDates()` |
 | `Calendar` | in its own zone, read in the zone written | as `Date` in UTC, read in the default zone | `isLegacyDates()` |
 
-Not restorable: built-in conversions are strict; a `Date` writes with a `Z` offset rather than a `[UTC]` zone, and a date read without an offset is in UTC; a value declared `Object` converts by its runtime type.
+Not restorable: built-in conversions are strict; a `Date` writes with a `Z` offset rather than a `[UTC]` zone, and a date read without an offset is in UTC; a value declared `Object` converts by its runtime type. A `TimeZone` reads with the full rules of its zone, where before it read as the offset in effect when read, without daylight saving time; a `SimpleTimeZone` reads only a fixed-offset zone.
 
 Removed in 7.1: `IuVault.of(Properties, Function<Type, IuJsonAdapter<?>>)`; use `IuVault.of(Properties, Jsonb)`.
 
@@ -234,6 +236,7 @@ Where the specification is silent or Yasson differs, the provider behaves as fol
 - **`SerializationContext.serialize(key, null, generator)`** omits the key when nulls are omitted, as a property would be; `serialize(null, generator)` without a key writes null.
 - **Built-in conversions are strict**, where Yasson reads a number from a string.
 - **Dates**: a `Date` or `Instant` writes with a `Z` offset, not `Z[UTC]`; a `Date` at midnight UTC, or a `Calendar` at midnight in its zone, writes as an ISO date.
+- **`SimpleTimeZone`** converts only a fixed-offset zone, by ID, and fails otherwise; a `TimeZone` converts any zone by ID with its full rules.
 - **Strict I-JSON** writes a `Calendar` with its offset, dropping a region zone, and doesn't restrict numbers.
 - **`BASE_64_URL`** writes padded, as `Base64.getUrlEncoder()` does; `IuJsonAdapter.BASE64_URL_UNPADDED` writes it unpadded.
 - **Lambdas and unresolved type variables** aren't inferred as component types, where Yasson binds an unresolved variable to `Object`; register them with the typed factories.

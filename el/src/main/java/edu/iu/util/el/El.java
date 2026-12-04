@@ -341,6 +341,7 @@ public final class El {
 				final var result = evalContext.getResult();
 				ElContext subContext = new ElContext(evalContext, false, null, evalContext.getContext(),
 						expression.substring(1, closeBracket), name -> evalContext.setResult(select(result, name)));
+				subContext.markAsRaw(); // operand, not output
 				evalStack.push(subContext);
 				break;
 			}
@@ -379,7 +380,7 @@ public final class El {
 							: expression.substring(1, unlessPos);
 
 					evalStack.push(new ElContext(evalContext, evalContext.getContext(), truthyExpression,
-							evalContext::setResult));
+							evalContext::setCompletedResult));
 
 					evalContext.setPositionAtEnd();
 				}
@@ -396,7 +397,7 @@ public final class El {
 				final var result = evalContext.getResult();
 				if (!isTruthy(result))
 					evalStack.push(new ElContext(evalContext, evalContext.getContext(), expression.substring(1),
-							evalContext::setResult));
+							evalContext::setCompletedResult));
 				else
 					evalContext.setResult(null);
 
@@ -409,9 +410,12 @@ public final class El {
 				final var operand = expression.substring(1, operandEnd);
 				if (isLiteral(operand))
 					evalContext.setMatchResult(literal(operand));
-				else
-					evalStack.push(
-							new ElContext(evalContext, evalContext.getContext(), operand, evalContext::setMatchResult));
+				else {
+					final var operandContext = new ElContext(evalContext, evalContext.getContext(), operand,
+							evalContext::setMatchResult);
+					operandContext.markAsRaw(); // operand, not output
+					evalStack.push(operandContext);
+				}
 
 				evalContext.advancePosition(operandEnd);
 				break;
@@ -467,7 +471,7 @@ public final class El {
 				case "p": {
 					final var parentContext = Objects.requireNonNull(evalContext.getParent(), "missing parent context");
 					evalStack.push(new ElContext(parentContext, parentContext.getContext(), expression.substring(1),
-							evalContext::setResult));
+							evalContext::setCompletedResult));
 					evalContext.setPositionAtEnd();
 					continue;
 				}
@@ -475,7 +479,7 @@ public final class El {
 				case "_": {
 					final var parentContext = Objects.requireNonNull(evalContext.getParent(), "missing parent context");
 					evalStack.push(new ElContext(parentContext, parentContext.getThis(), expression.substring(1),
-							evalContext::setResult));
+							evalContext::setCompletedResult));
 					evalContext.setPositionAtEnd();
 					continue;
 				}

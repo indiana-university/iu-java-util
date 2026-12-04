@@ -39,6 +39,18 @@ import javax.sql.PooledConnection;
 
 /**
  * Holds a {@link PooledConnection}.
+ *
+ * <p>
+ * A holder is <em>lent</em> from {@link #usageStarted(ScheduledFuture)} until
+ * the first subsequent {@link #usageComplete()}, and only a lent holder may be
+ * returned to the pool. The pool runs {@link #validate(String)} before
+ * {@link #usageStarted(ScheduledFuture)}, so the
+ * {@link javax.sql.ConnectionEventListener#connectionClosed(javax.sql.ConnectionEvent)
+ * connectionClosed} event the driver fires when validation closes its logical
+ * connection finds the holder not lent and is ignored, rather than placing the
+ * connection back in the reusable queue while it is being checked out. Any
+ * duplicate return of a connection that is no longer lent is likewise ignored.
+ * </p>
  */
 class PooledConnectionHolder {
 
@@ -50,7 +62,8 @@ class PooledConnectionHolder {
 
 	private volatile Instant lastUse;
 	private volatile int usageCount;
-	private volatile ScheduledFuture<?> reaperTask;
+	private ScheduledFuture<?> reaperTask;
+	private boolean lent;
 
 	/**
 	 * Constructor
@@ -64,27 +77,43 @@ class PooledConnectionHolder {
 	}
 
 	/**
-	 * Invoked when a connection is checked out from the pool.
-	 * 
+	 * Invoked immediately before a validated connection is lent from the pool;
+	 * marks the holder as lent.
+	 *
 	 * @param reaperTask abandoned connection reaper task to be canceled by
 	 *                   {@link #usageComplete()}
 	 */
-	void usageStarted(ScheduledFuture<?> reaperTask) {
+	synchronized void usageStarted(ScheduledFuture<?> reaperTask) {
 		this.reaperTask = reaperTask;
+		lent = true;
 	}
 
 	/**
-	 * Increments the number of times the connection has been used, and sets the
-	 * last usage time to the current time.
+	 * Ends a usage started by {@link #usageStarted(ScheduledFuture)}: cancels the
+	 * abandoned connection reaper task, increments the number of times the
+	 * connection has been used, sets the last usage time to the current time, and
+	 * clears the lent flag.
+	 *
+	 * <p>
+	 * Has no effect if the holder is not lent, i.e., when the connection is closed
+	 * during validation or returned more than once.
+	 * </p>
+	 *
+	 * @return true if the holder was lent and is now eligible for reuse; false if
+	 *         the holder was not lent and the caller <em>must not</em> return it to
+	 *         the pool
 	 */
-	synchronized void usageComplete() {
-		final var reaperTask = this.reaperTask;
-		this.reaperTask = null;
-		if (reaperTask != null)
-			reaperTask.cancel(false);
+	synchronized boolean usageComplete() {
+		if (!lent)
+			return false;
+		lent = false;
+
+		reaperTask.cancel(false);
+		reaperTask = null;
 
 		lastUse = Instant.now();
 		usageCount++;
+		return true;
 	}
 
 	/**
@@ -107,7 +136,13 @@ class PooledConnectionHolder {
 
 	/**
 	 * Validates {@link #pooledConnection} as connected and usable.
-	 * 
+	 *
+	 * <p>
+	 * <em>Must</em> be invoked only while the holder is not lent; closing the
+	 * logical connection used for validation fires a {@code connectionClosed}
+	 * event that is ignored for that reason.
+	 * </p>
+	 *
 	 * @param validationQuery SQL to execute on the connection, <em>should</em>
 	 *                        produce at least one row with a non-null value in the
 	 *                        first column

@@ -36,6 +36,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -64,12 +65,20 @@ public class PooledConnectionHolderTest {
 		assertEquals(0, holder.getUsageCount());
 		assertNull(holder.getLastUse());
 
+		assertFalse(holder.usageComplete());
+		assertEquals(0, holder.getUsageCount());
+		assertNull(holder.getLastUse());
+
 		final var reaperTask = mock(ScheduledFuture.class);
 		holder.usageStarted(reaperTask);
 
-		holder.usageComplete();
+		assertTrue(holder.usageComplete());
 		assertEquals(1, holder.getUsageCount());
 		assertFalse(holder.getLastUse().isBefore(initTime));
+		verify(reaperTask).cancel(false);
+
+		assertFalse(holder.usageComplete());
+		assertEquals(1, holder.getUsageCount());
 		verify(reaperTask).cancel(false);
 	}
 

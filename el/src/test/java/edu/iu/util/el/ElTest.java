@@ -635,4 +635,51 @@ public class ElTest {
 		assertEquals("baz", IuJsonAdapter.of(String.class).fromJson(El.eval(context, "$.arr.2?_!$.arr.1")));
 		assertEquals("bar", IuJsonAdapter.of(String.class).fromJson(El.eval(context, "$.arr?_.1!'arr is falsy")));
 	}
+
+	@Test
+	public void testTemplateEscapesExpressionResults() {
+		final var markup = "\"><script>alert(1)</script>";
+		final var escaped = "&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;";
+		final var context = Json.createObjectBuilder().add("v", markup).add("t", true).build();
+		final var str = IuJsonAdapter.of(String.class);
+
+		// holes are escaped by default, including inside an attribute
+		assertEquals("<a title=\"" + escaped + "\">" + escaped + "</a>",
+				str.fromJson(El.eval(context, "<`<a title=\"{$.v}\">{$.v}</a>`")));
+
+		// @ inserts raw text
+		assertEquals("<p>" + markup + "</p>", str.fromJson(El.eval(context, "<`<p>{@$.v}</p>`")));
+
+		// a nested template's markup is inserted as-is, and its own holes are escaped
+		// exactly once
+		assertEquals("<p><b>" + escaped + "</b></p>", str.fromJson(El.eval(context, "<`<p>{<`<b>{$.v}</b>`}</p>`")));
+		assertEquals("<p><i>" + escaped + "</i></p>",
+				str.fromJson(El.eval(context, "<`<p>{$.t?<`<i>{$.v}</i>`}</p>`")));
+		assertEquals("<i>" + escaped + "</i>", str.fromJson(El.eval(context, "$.t?<`<i>{$.v}</i>`")));
+		final var resourceContext = Json.createObjectBuilder()
+				.add("foo", Json.createObjectBuilder().add("bar",
+						Json.createObjectBuilder().add("success", true).add("message", markup)))
+				.build();
+		assertEquals("What do we have here? a success " + escaped + "!", str.fromJson(
+				El.eval(resourceContext, "$.foo<'el/parentTemplate", ElTest::readResource)));
+
+		// a conditional branch is escaped exactly once, and honors @
+		assertEquals("<p>" + escaped + "</p>", str.fromJson(El.eval(context, "<`<p>{$.t?$.v}</p>`")));
+		assertEquals("<p>" + markup + "</p>", str.fromJson(El.eval(context, "<`<p>{$.t?@$.v}</p>`")));
+		assertEquals("<p>" + escaped + "</p>", str.fromJson(El.eval(context, "$.v<`<p>{p.v}</p>`")));
+		assertEquals("<p>" + escaped + "</p>", str.fromJson(El.eval(context, "$.v<`<p>{_}</p>`")));
+		assertEquals(escaped, str.fromJson(El.eval(context, "$.t?$.v")));
+		assertEquals(escaped, str.fromJson(El.eval(context, "$.missing!$.v")));
+		assertEquals(markup, str.fromJson(El.eval(context, "$.t?@$.v")));
+	}
+
+	@Test
+	public void testOperandsAreNotEscaped() {
+		final var context = Json.createObjectBuilder().add("k", "a\"b").add("a\"b", "found").add("v", "x\"y")
+				.add("w", "x\"y").build();
+		assertEquals("found", IuJsonAdapter.of(String.class).fromJson(El.eval(context, "$[$.k]")));
+		assertEquals(JsonValue.TRUE, El.eval(context, "$.v=$.w"));
+		assertEquals(JsonValue.TRUE, El.eval(context, "$.v=x\"y"));
+		assertEquals("yes", IuJsonAdapter.of(String.class).fromJson(El.eval(context, "<`{$.v=$.w?'yes}`")));
+	}
 }

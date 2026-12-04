@@ -500,7 +500,15 @@ public final class SamlServiceProvider implements IuSamlServiceProvider {
 					}
 				}, "Invalid SAMLResponse");
 
-				final var entityId = response.getIssuer().getValue();
+				// The Response Issuer selects the keys its signature is verified with,
+				// so it must name a configured IdP before any trust is established:
+				// any other entity in loaded metadata (e.g., a federation aggregate)
+				// would otherwise be able to vouch for assertions.
+				final var entityId = IuObject.require( //
+						Objects.requireNonNull(IuObject.convert(response.getIssuer(), Issuer::getValue),
+								"Missing SAML Response Issuer"), //
+						issuer -> IuIterable.contains(config.getIdentityProviderEntityIds(), issuer), //
+						"SAML Response Issuer is not a configured identity provider");
 				LOG.fine(() -> "SAML2 authentication response\nEntity ID: " + entityId + "\nPOST URL: "
 						+ postUri.toString() + "\n" + XmlDomUtil.getContent(response.getDOM()));
 

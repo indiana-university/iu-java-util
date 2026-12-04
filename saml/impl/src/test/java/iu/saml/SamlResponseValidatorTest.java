@@ -44,6 +44,7 @@ import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -62,6 +63,8 @@ import java.util.logging.Level;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.opensaml.core.xml.config.XMLObjectProviderRegistrySupport;
+import org.opensaml.saml.common.SAMLVersion;
 import org.opensaml.saml.common.assertion.ValidationContext;
 import org.opensaml.saml.common.assertion.ValidationResult;
 import org.opensaml.saml.saml2.assertion.SAML20AssertionValidator;
@@ -394,6 +397,51 @@ public class SamlResponseValidatorTest {
 			final var assertions = principal.getAssertions().iterator();
 			assertEquals(mockSamlAssertion.constructed().get(0), assertions.next());
 			assertEquals(mockSamlAssertion.constructed().get(1), assertions.next());
+		}
+	}
+
+	@Test
+	void testRequiresConfiguredIssuer() {
+		final var trustEngine = mock(ExplicitKeySignatureTrustEngine.class);
+		assertEquals("Missing IDP entity ID", assertThrows(NullPointerException.class,
+				() -> new SamlResponseValidator(postUri, null, sessionId, remoteAddr, config, trustEngine))
+				.getMessage());
+		assertEquals("IDP entity ID is not a configured identity provider",
+				assertThrows(IllegalArgumentException.class, () -> new SamlResponseValidator(postUri,
+						IdGenerator.generateId(), sessionId, remoteAddr, config, trustEngine)).getMessage());
+	}
+
+	@Test
+	void testAssertionIssuerMustMatchResponseIssuer() {
+		// both IdPs are configured, but the response was issued by entityId
+		final var otherEntityId = IdGenerator.generateId();
+		when(config.getIdentityProviderEntityIds()).thenReturn(IuIterable.iter(entityId, otherEntityId));
+		final var trustEngine = mock(ExplicitKeySignatureTrustEngine.class);
+
+		IuTestLogger.expect(SamlResponseValidator.class.getName(), Level.FINE, "SamlResponseValidator spEntityId: "
+				+ spEntityId + "; postUri: " + postUri + "; allowedRange: \\[\\]; staticParams: .*");
+		final var validator = new SamlResponseValidator(postUri, entityId, sessionId, remoteAddr, config,
+				trustEngine);
+
+		final var builders = XMLObjectProviderRegistrySupport.getBuilderFactory();
+		for (final var assertionIssuer : new String[] { otherEntityId, null }) {
+			final var assertion = (Assertion) builders.getBuilder(Assertion.DEFAULT_ELEMENT_NAME)
+					.buildObject(Assertion.DEFAULT_ELEMENT_NAME);
+			assertion.setID(IdGenerator.generateId());
+			assertion.setVersion(SAMLVersion.VERSION_20);
+			assertion.setIssueInstant(Instant.now());
+			if (assertionIssuer != null) {
+				final var issuer = (Issuer) builders.getBuilder(Issuer.DEFAULT_ELEMENT_NAME)
+						.buildObject(Issuer.DEFAULT_ELEMENT_NAME);
+				issuer.setValue(assertionIssuer);
+				assertion.setIssuer(issuer);
+			}
+
+			final var error = assertThrows(IllegalArgumentException.class,
+					() -> validator.validateAssertion(assertion));
+			assertTrue(error.getMessage().startsWith("SAML assertion validation result INVALID: ")
+					&& error.getMessage().contains("Issuer"), error::getMessage);
+			verify(trustEngine, never()).getCredentialResolver();
 		}
 	}
 

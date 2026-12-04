@@ -643,6 +643,116 @@ public class SamlServiceProviderTest {
 		}
 	}
 
+	@Test
+	void testVerifyResponseFromUnconfiguredIdpInMetadata() {
+		final var configuredEntityId = IdGenerator.generateId();
+		final var unconfiguredEntityId = IdGenerator.generateId();
+		final var issuer = mock(Issuer.class);
+		when(issuer.getValue()).thenReturn(unconfiguredEntityId);
+		assertVerifyResponseRejectsIssuer(configuredEntityId, unconfiguredEntityId, issuer,
+				IllegalArgumentException.class, "SAML Response Issuer is not a configured identity provider");
+	}
+
+	@Test
+	void testVerifyResponseWithoutIssuer() {
+		assertVerifyResponseRejectsIssuer(IdGenerator.generateId(), IdGenerator.generateId(), null,
+				NullPointerException.class, "Missing SAML Response Issuer");
+	}
+
+	@Test
+	void testVerifyResponseWithoutIssuerValue() {
+		assertVerifyResponseRejectsIssuer(IdGenerator.generateId(), IdGenerator.generateId(), mock(Issuer.class),
+				NullPointerException.class, "Missing SAML Response Issuer");
+	}
+
+	/**
+	 * Verifies that a response is rejected by its Issuer before any trust is
+	 * established for the entity that signed it.
+	 *
+	 * @param configuredEntityId   the only configured IdP
+	 * @param unconfiguredEntityId another IdP published in the same metadata
+	 * @param issuer               response Issuer
+	 * @param expectedError        expected error type
+	 * @param expectedMessage      expected error message
+	 */
+	@SuppressWarnings("unchecked")
+	private void assertVerifyResponseRejectsIssuer(String configuredEntityId, String unconfiguredEntityId,
+			Issuer issuer, Class<? extends Throwable> expectedError, String expectedMessage) {
+		final var config = mock(IuSamlServiceProviderMetadata.class);
+		when(config.getIdentityProviderEntityIds()).thenReturn(IuIterable.iter(configuredEntityId));
+
+		final var postUri = URI.create(IdGenerator.generateId());
+		final var cookies = mock(Iterable.class);
+		final var requestAttributes = mock(IuRequestAttributes.class);
+		when(requestAttributes.getRequestUri()).thenReturn(postUri);
+		when(requestAttributes.getRemoteAddr()).thenReturn(IdGenerator.generateId());
+		when(requestAttributes.getCookies()).thenReturn(cookies);
+
+		final var sessionHandler = mock(IuSessionHandler.class);
+		final var session = mock(IuSession.class);
+		when(sessionHandler.activate(cookies)).thenReturn(session);
+
+		final var preAuth = mock(SamlPreAuthentication.class);
+		when(session.getDetail(SamlPreAuthentication.class)).thenReturn(preAuth);
+
+		final var returnUri = URI.create(IdGenerator.generateId());
+		final var relayState = IdGenerator.generateId();
+		when(preAuth.getPostUri()).thenReturn(postUri);
+		when(preAuth.getReturnUri()).thenReturn(returnUri);
+		when(preAuth.getSessionId()).thenReturn(IdGenerator.generateId());
+		when(preAuth.getRelayState()).thenReturn(relayState);
+
+		final var postAuth = mock(SamlPostAuthentication.class);
+		when(session.getDetail(SamlPostAuthentication.class)).thenReturn(postAuth);
+
+		final var setCookie = IdGenerator.generateId();
+		when(sessionHandler.store(session)).thenReturn(setCookie);
+
+		final var samlResponseBytes = new byte[32];
+		ThreadLocalRandom.current().nextBytes(samlResponseBytes);
+		final var samlResponse = IuText.base64(samlResponseBytes);
+		final var sp = new SamlServiceProvider(() -> config, sessionHandler);
+
+		final var response = mock(Response.class);
+		when(response.getIssuer()).thenReturn(issuer);
+
+		// metadata publishes an IDPSSODescriptor for both entities
+		final var metadata = mock(MetadataResolver.class);
+		for (final var entityId : List.of(configuredEntityId, unconfiguredEntityId)) {
+			final var entity = mock(EntityDescriptor.class);
+			when(entity.getIDPSSODescriptor("urn:oasis:names:tc:SAML:2.0:protocol"))
+					.thenReturn(mock(IDPSSODescriptor.class));
+			assertDoesNotThrow(() -> when(metadata.resolveSingle(argThat(a -> a != null && entityId
+					.equals(a.get(EntityIdCriterion.class).getEntityId())))).thenReturn(entity));
+		}
+
+		try (final var mockXMLObjectSupport = mockStatic(XMLObjectSupport.class);
+				final var mockSamlServiceProvider = mockStatic(SamlServiceProvider.class);
+				final var mockSamlResponseValidator = mockConstruction(SamlResponseValidator.class)) {
+			mockXMLObjectSupport.when(() -> XMLObjectSupport
+					.unmarshallFromInputStream(eq(XMLObjectProviderRegistrySupport.getParserPool()), any()))
+					.thenReturn(response);
+			mockSamlServiceProvider.when(() -> SamlServiceProvider.readMetadata(config)).thenReturn(metadata);
+
+			IuTestLogger.expect(SamlServiceProvider.class.getName(), Level.INFO, "Invalid SAML Response",
+					expectedError, a -> a.getMessage().equals(expectedMessage));
+			final var redirect = sp.verifyResponse(requestAttributes, samlResponse, relayState);
+
+			verify(postAuth).setInvalid(true);
+			verify(postAuth, never()).setName(any());
+			verify(session).setSameSite("Lax");
+			assertEquals(returnUri, redirect.getLocation());
+			assertEquals(setCookie, redirect.getSetCookie());
+			verify(sessionHandler).remove(cookies);
+
+			// no trust was established for the response issuer
+			mockSamlServiceProvider.verify(() -> SamlServiceProvider.createTrustEngine(any(), any()), never());
+			assertEquals(0, mockSamlResponseValidator.constructed().size());
+			assertDoesNotThrow(() -> verify(metadata, never()).resolveSingle(any()));
+			verify(response, never()).getSignature();
+		}
+	}
+
 	@SuppressWarnings("unchecked")
 	@Test
 	void testVerifyResponseSocial() {

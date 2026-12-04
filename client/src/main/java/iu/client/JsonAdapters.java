@@ -252,9 +252,10 @@ public final class JsonAdapters {
 		if (erased == Period.class)
 			return ParsingJsonAdapter.of(Period.class, Period::parse);
 		if (erased == SimpleTimeZone.class)
-			return TimeZoneJsonAdapter.INSTANCE;
+			return ParsingJsonAdapter.of(SimpleTimeZone.class, TimeZones::simpleTimeZone,
+					TimeZones::simpleTimeZoneId);
 		if (erased == TimeZone.class)
-			return TimeZoneJsonAdapter.INSTANCE;
+			return ParsingJsonAdapter.of(TimeZone.class, TimeZones::timeZone, TimeZone::getID);
 		if (erased == ZonedDateTime.class)
 			return ParsingJsonAdapter.of(ZonedDateTime.class, ZonedDateTime::parse,
 					DateTimeFormatter.ISO_ZONED_DATE_TIME::format);
