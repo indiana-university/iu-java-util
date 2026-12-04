@@ -45,6 +45,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -884,8 +885,9 @@ public class OidcAuthorizeEndpointTest {
 			return null;
 		}).when(dataStore).put(any(), any(), any());
 
+		// twice: the grant's family record, then the grant itself
 		authorize(request(), authenticated(Instant.now().plusSeconds(60L)));
-		verify(dataStore).put(any(), any(), any());
+		verify(dataStore, times(2)).put(any(), any(), any());
 	}
 
 	@Test
@@ -978,8 +980,9 @@ public class OidcAuthorizeEndpointTest {
 		final var code = issuedCode(authorize(request(), authenticated(Instant.now().plusSeconds(60L))));
 
 		// the reference the client carries is the key the entry is encrypted to, and
-		// the entry lives exactly as long as the code remains redeemable
-		verify(dataStore).put(any(), any(), org.mockito.ArgumentMatchers.eq(Duration.ofMinutes(1L)));
+		// the entry lives exactly as long as the code remains redeemable -- and so
+		// does the record of the family the code begins
+		verify(dataStore, times(2)).put(any(), any(), org.mockito.ArgumentMatchers.eq(Duration.ofMinutes(1L)));
 		assertNotNull(code);
 	}
 

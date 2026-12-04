@@ -817,14 +817,15 @@ public class OidcTokenEndpoint {
 				"Missing refresh token TTL");
 
 		// verified against whichever of this provider's own signing keys the reference
-		// names, rather than the default or the authenticated endpoint's registered
-		// alg: a rotation that puts a new key first must not spend every outstanding
-		// reference. The reference is never read by anything but this provider, so
-		// it has no reason to vary with what the client's ID tokens are signed with,
-		// and a client authenticating through a
-		// different one of its own registrations than the one that issued the
-		// reference -- or a refresh token redeemed through a different endpoint than
-		// the one it descends from -- must still verify
+		// names by kid, for the alg its signature declares, rather than the default or
+		// the authenticated endpoint's registered alg: a rotation that puts a new key
+		// first must not spend every outstanding reference, and a reference naming no
+		// key never verifies. The reference is never read by anything but this
+		// provider, so it has no reason to vary with what the client's ID tokens are
+		// signed with, and a client authenticating through a different one of its own
+		// registrations than the one that issued the reference -- or a refresh token
+		// redeemed through a different endpoint than the one it descends from -- must
+		// still verify
 		try {
 			return Objects.requireNonNull(
 					grantStore.take(type, issuer.issuer(), issuer::verificationKey, reference, tombstoneTtl),

@@ -36,7 +36,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Objects;
-import java.util.function.Function;
+import java.util.function.BiFunction;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -107,9 +107,27 @@ import edu.iu.jwt.WebToken;
  * A tombstone is written before the grant is decrypted, so a reference stays
  * spent whether or not it verified, and is named with its family only once the
  * grant has been read &mdash; the family rides inside the ciphertext, which a
- * replay never gets far enough to reach. A grant recorded before families were
- * carried reads {@code null} and is redeemed normally; there is simply no line
- * to revoke it as part of.
+ * replay never gets far enough to reach. So the family is also recorded on its
+ * own, in plain text beside the grant, when the grant is {@link #put written}:
+ * filed under a digest of the grant's own store key and living exactly as long
+ * as the grant does. That record is what a replay reads when it finds a bare
+ * tombstone &mdash; one written by a presentation that has not yet read the
+ * grant, because the two are racing &mdash; so the line is revoked however the
+ * race falls. The family is a random identifier naming a line, not a principal
+ * or a client, so writing it outside the ciphertext discloses no more than which
+ * stored references belong to the same line.
+ * </p>
+ *
+ * <p>
+ * Neither racer needs anything more than that. If the replay finishes first,
+ * the line is already revoked by the time the winning presentation checks for
+ * revocation, so it is refused too. If the winning presentation finishes first,
+ * it has already redeemed &mdash; but the refresh token it rotated to belongs
+ * to the same line, so it is refused the first time it is presented. A
+ * tombstone named with its family outlives the family record, so a replay after
+ * the grant would have expired still revokes the line. A grant recorded before
+ * families were carried reads {@code null} and is redeemed normally; there is
+ * simply no line to revoke it as part of, and no family record is written.
  * </p>
  *
  * <h2>Getting one</h2>
@@ -153,6 +171,9 @@ public final class GrantStore {
 	/** Prefix distinguishing a family revocation key from a reference. */
 	private static final String REVOKED = "revoked";
 
+	/** Prefix distinguishing a family record key from a reference. */
+	private static final byte[] FAMILY = IuText.utf8("family ");
+
 	/**
 	 * Files the digest a reference of one kind resolves through.
 	 *
@@ -187,6 +208,26 @@ public final class GrantStore {
 	 */
 	private static byte[] revokedKey(String family) {
 		return IuDigest.sha256(IuText.utf8(REVOKED + ' ' + family));
+	}
+
+	/**
+	 * Files the record naming the family a stored grant belongs to.
+	 *
+	 * <p>
+	 * Derived from the grant's own store key rather than from the reference, so
+	 * {@link #take} finds it from what it has already computed, and digested with
+	 * a prefix so it can never collide with a reference's store key or a family's
+	 * revocation key.
+	 * </p>
+	 *
+	 * @param storeKey store key the grant is filed under
+	 * @return store key
+	 */
+	private static byte[] familyKey(byte[] storeKey) {
+		final var keyed = new byte[FAMILY.length + storeKey.length];
+		System.arraycopy(FAMILY, 0, keyed, 0, FAMILY.length);
+		System.arraycopy(storeKey, 0, keyed, FAMILY.length, storeKey.length);
+		return IuDigest.sha256(keyed);
 	}
 
 	/**
@@ -242,16 +283,26 @@ public final class GrantStore {
 	/**
 	 * Writes a grant and answers the reference that redeems it.
 	 *
+	 * <p>
+	 * A grant belonging to a {@link OidcGrant#getFamily() family} has the family
+	 * recorded beside it first, for as long as the grant itself lives, so a
+	 * replay racing its redemption can name the line to revoke before the grant
+	 * has been read. Written first so there is never a moment the grant can be
+	 * presented without it.
+	 * </p>
+	 *
 	 * @param type      reference type, either {@link #CODE} or {@link #REFRESH}
 	 * @param issuer    this provider's issuer identifier, named as both issuer and
 	 *                  audience since the wrapped token is never read by anything
 	 *                  but this provider
-	 * @param issuerKey key the grant is signed with
+	 * @param issuerKey key the grant is signed with, which must have a {@code kid}
 	 * @param ttl       how long the reference remains redeemable, which is also how
 	 *                  long the entry lives, so a grant that is never redeemed
 	 *                  isn't left behind for the store to accumulate
 	 * @param grant     grant to hand over
 	 * @return opaque reference
+	 * @throws NullPointerException if {@code ttl} is {@code null}, or the issuer
+	 *                              key declares no algorithm or no {@code kid}
 	 */
 	public String put(String type, URI issuer, WebKey issuerKey, Duration ttl, OidcGrant grant) {
 		Objects.requireNonNull(ttl, "Missing " + type + " token time to live");
@@ -274,7 +325,16 @@ public final class GrantStore {
 		final var token = OidcJose.signAndEncrypt(claims, type, issuerKey, secretKey, ENCRYPTION);
 
 		final var key = secretKey.getKey();
-		store.put(storeKey(type, key), IuText.utf8(token), ttl);
+		final var storeKey = storeKey(type, key);
+
+		// recorded before the grant, so whatever can present the reference can find
+		// the family too: a replay that reads a bare tombstone, because it raced a
+		// presentation still reading the grant, revokes the line through this
+		final var family = grant.getFamily();
+		if (family != null)
+			store.put(familyKey(storeKey), IuText.utf8(family), ttl);
+
+		store.put(storeKey, IuText.utf8(token), ttl);
 
 		return IuText.base64Url(key);
 	}
@@ -290,7 +350,7 @@ public final class GrantStore {
 	 * {@link IuDataStore#getAndPut store operation}, so two concurrent
 	 * presentations of the same reference can never both read a live grant before
 	 * either writes the tombstone &mdash; the second always reads the tombstone
-	 * the first just wrote, and only the first ever redeems.
+	 * the first just wrote, and only the first can ever redeem.
 	 * </p>
 	 *
 	 * <p>
@@ -300,7 +360,10 @@ public final class GrantStore {
 	 * before</em> &mdash; so someone other than the party it was issued to is
 	 * holding it. That second case revokes every reference descending from the same
 	 * authorization, which is the point: rotation alone refuses the replay while
-	 * leaving whatever the attacker rotated to still live.
+	 * leaving whatever the attacker rotated to still live. The family to revoke is
+	 * read from the tombstone once a presentation has named it there, and from the
+	 * family record {@link #put} wrote beside the grant when the tombstone is still
+	 * bare &mdash; which is what a replay racing the first presentation reads.
 	 * </p>
 	 *
 	 * @param type      reference type, either {@link #CODE} or {@link #REFRESH}
@@ -308,9 +371,12 @@ public final class GrantStore {
 	 *                  as both issuer and audience
 	 * @param issuerKeys   resolves the key the grant was signed with from the
 	 *                     {@code kid} its signature names, or {@code null} when it
-	 *                     names none; selected by key ID rather than fixed, so a
-	 *                     reference signed before a key rotation still verifies
-	 *                     while the key that signed it remains configured
+	 *                     names none, and the {@code alg} its signature declares;
+	 *                     selected by key ID rather than fixed, so a reference
+	 *                     signed before a key rotation still verifies while the
+	 *                     key that signed it remains configured. Expected to refuse
+	 *                     a {@code null} key ID, which {@link
+	 *                     OidcIssuer#verificationKey(String, Algorithm)} does
 	 * @param reference    reference presented by the client
 	 * @param tombstoneTtl how long a spent reference is remembered, which bounds
 	 *                     the window a replay is still detectable in; at least as
@@ -322,7 +388,7 @@ public final class GrantStore {
 	 *                               against this provider's issuer, audience, and
 	 *                               expiry
 	 */
-	public OidcGrant take(String type, URI issuer, Function<String, WebKey> issuerKeys, String reference,
+	public OidcGrant take(String type, URI issuer, BiFunction<String, Algorithm, WebKey> issuerKeys, String reference,
 			Duration tombstoneTtl) {
 		final byte[] secretKey;
 		try {
@@ -355,11 +421,23 @@ public final class GrantStore {
 		// party that does. Revoking the line it belongs to is what keeps the attacker
 		// from keeping the token they rotated to -- refusing this presentation alone
 		// would leave them holding a live one and the legitimate client locked out.
-		// A racing presentation that lost the getAndPut above reads the tombstone this
-		// one just wrote and lands here too, which is exactly the point: only one of
-		// the two ever redeems, and the other is refused rather than silently ignored
+		// A presentation racing another that won the getAndPut above lands here too,
+		// reading the bare tombstone the winner wrote before it had read the grant,
+		// so the tombstone names no family. The family record put() wrote beside the
+		// grant names it instead, and revoking it here refuses the winner either way:
+		// at its revocation check below if it hasn't reached that yet, or at the
+		// first presentation of the refresh token it rotated to if it has. A tombstone
+		// the winner has since named outlives that record, which only lasts as long
+		// as the grant would have, so a replay after then still revokes the line
 		if (isSpent(stored)) {
-			final var family = spentFamily(stored);
+			var spentFamily = spentFamily(stored);
+			if (spentFamily == null) {
+				final var recorded = store.get(familyKey(key));
+				if (recorded != null)
+					spentFamily = IuText.utf8(recorded);
+			}
+
+			final var family = spentFamily;
 			LOG.warning(() -> "grant-reject:replayed:" + type + (family == null ? "" : ":" + family));
 
 			if (family != null)
@@ -372,10 +450,14 @@ public final class GrantStore {
 		try {
 			// decrypted before the signing key is chosen, since the kid naming it is in
 			// the signature's protected header, inside the ciphertext. Naming a key only
-			// picks a candidate; it does not make the signature verify against it
+			// picks a candidate; it does not make the signature verify against it. The
+			// key has to be named, and has to sign with the algorithm the header
+			// declares: a header naming no key, or naming one that can't have made this
+			// signature, doesn't verify
 			final var signed = WebEncryption.parse(IuText.utf8(stored))
 					.decryptText(WebKey.builder(Type.RAW).key(secretKey).build());
-			final var issuerKey = issuerKeys.apply(WebCryptoHeader.getProtectedHeader(signed).getKeyId());
+			final var header = WebCryptoHeader.getProtectedHeader(signed);
+			final var issuerKey = issuerKeys.apply(header.getKeyId(), header.getAlgorithm());
 			token = WebToken.verify(signed, issuerKey);
 			token.validateClaims(issuer, issuer, Duration.between(token.getIssuedAt(), token.getExpires()));
 		} catch (Exception e) {
@@ -394,7 +476,9 @@ public final class GrantStore {
 		else {
 			// named on the tombstone so a later replay of this same reference knows what
 			// to revoke -- the family is inside the ciphertext, which a replay never
-			// gets far enough to read
+			// gets far enough to read, and the family record put() wrote expires with
+			// the grant, while the tombstone is remembered for as long as a replay is
+			// still worth detecting
 			store.put(key, spentMarker(family), tombstoneTtl);
 
 			if (store.get(revokedKey(family)) != null) {

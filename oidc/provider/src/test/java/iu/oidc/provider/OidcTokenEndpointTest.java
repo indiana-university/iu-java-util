@@ -1012,7 +1012,10 @@ public class OidcTokenEndpointTest {
 	void testAReferenceSignedByARetiredKeyIsRefused() {
 		register();
 
+		// removing the old key, rather than keeping it until what it signed expires,
+		// leaves everything it signed unredeemable
 		final var code = store(GrantStore.CODE, grant("openid"), ACCESS_TTL);
+		final var refreshToken = store(GrantStore.REFRESH, grant("openid"), ACCESS_TTL);
 		jwks = List.of(WebKey.builder(Algorithm.ES256).keyId(IdGenerator.generateId()).ephemeral().build());
 
 		final var redeem = request("authorization_code");
@@ -1021,6 +1024,12 @@ public class OidcTokenEndpointTest {
 		IuTestLogger.expect(GrantStore.class.getName(), Level.WARNING, "grant-reject:unverified:grant\\+jwt",
 				IllegalStateException.class);
 		assertError("invalid_grant", "Invalid or expired " + GrantStore.CODE + " reference", 400, redeem);
+
+		final var refresh = request("refresh_token");
+		when(refresh.getRefreshToken()).thenReturn(refreshToken);
+		IuTestLogger.expect(GrantStore.class.getName(), Level.WARNING, "grant-reject:unverified:refresh\\+jwt",
+				IllegalStateException.class);
+		assertError("invalid_grant", "Invalid or expired " + GrantStore.REFRESH + " reference", 400, refresh);
 	}
 
 	@Test

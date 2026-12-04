@@ -33,8 +33,10 @@ package iu.oidc.provider;
 
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Supplier;
 
 import edu.iu.crypt.WebKey;
@@ -66,6 +68,30 @@ import edu.iu.oidc.config.IuOidcProviderConfiguration;
  * {@link OidcJose#sign(String, String, WebKey) signing} reads the algorithm
  * back off the key it was handed. Keeping selection here means nothing is ever
  * signed with an algorithm no published key could verify.
+ * </p>
+ *
+ * <h2>Every key is named</h2>
+ *
+ * <p>
+ * Every configured key carries a {@code kid}, unique across the whole key set
+ * &mdash; signing and encryption keys alike &mdash; and every signature this
+ * provider makes names the key that made it. OpenID Connect Core 1.0 &sect;10.1
+ * requires a {@code kid} in the JOSE header whenever a JWK Set holds more than
+ * one key, and a key set has to grow to two keys to be rotated at all, so the
+ * requirement is applied from the first key rather than discovered at the first
+ * rotation. The key set is checked wherever it is read &mdash; selecting a key
+ * to sign with, resolving one to verify with, and publishing the set &mdash;
+ * and a key without a {@code kid}, or one sharing another's, is a configuration
+ * fault named by its position in the set.
+ * </p>
+ *
+ * <p>
+ * Verification resolves a key by exact {@code kid} and never falls back to a
+ * default: what names no key, or names one that cannot sign with the algorithm
+ * its header declares, does not verify. That is what makes rotation safe &mdash;
+ * add the new key with a distinct {@code kid} ahead of the old one, and keep the
+ * old one configured until everything it signed that is still outstanding has
+ * expired.
  * </p>
  */
 public class OidcIssuer {
@@ -142,7 +168,8 @@ public class OidcIssuer {
 	 * key configured.
 	 *
 	 * @return issuer signing key
-	 * @throws IllegalStateException if no configured key can sign
+	 * @throws IllegalStateException if no configured key can sign, or a configured
+	 *                               key has no {@code kid} or shares another's
 	 */
 	public WebKey issuerKey() {
 		return issuerKey(null);
@@ -162,21 +189,16 @@ public class OidcIssuer {
 	 *                  signing key configured
 	 * @return issuer signing key
 	 * @throws IllegalStateException if no configured key can sign with
-	 *                               {@code algorithm}
+	 *                               {@code algorithm}, or a configured key has no
+	 *                               {@code kid} or shares another's
 	 */
 	public WebKey issuerKey(Algorithm algorithm) {
-		final var jwks = configuration().getJwks();
-		if (jwks != null)
-			for (final var jwk : jwks) {
-				if (jwk == null)
-					continue;
-
-				final var keyAlgorithm = jwk.getAlgorithm();
-				if (keyAlgorithm != null //
-						&& Use.SIGN.equals(keyAlgorithm.use) //
-						&& (algorithm == null || algorithm.equals(keyAlgorithm)))
-					return jwk;
-			}
+		for (final var jwk : keys(configuration().getJwks())) {
+			final var keyAlgorithm = jwk.getAlgorithm();
+			if (isSigning(keyAlgorithm) //
+					&& (algorithm == null || algorithm.equals(keyAlgorithm)))
+				return jwk;
+		}
 
 		throw new IllegalStateException("No issuer signing key" + (algorithm == null ? "" : " for " + algorithm.alg));
 	}
@@ -189,28 +211,24 @@ public class OidcIssuer {
 	 * signs today, so what was signed before a key rotation still verifies for as
 	 * long as the key that signed it remains configured &mdash; a rotation that
 	 * adds a new key ahead of the old one doesn't spend every outstanding
-	 * authorization code and refresh token. A signature naming no key can only
-	 * have come from a key configured without one, so it falls back to
-	 * {@link #issuerKey() the default}.
+	 * authorization code and refresh token. A signature naming no key never
+	 * verifies: every key this provider signs with is named, so there is no
+	 * default to fall back to that this provider could have signed with.
 	 * </p>
 	 *
-	 * @param keyId {@code kid} the signature names, or {@code null} if it names
-	 *              none
+	 * @param keyId     {@code kid} the signature names
+	 * @param algorithm {@code alg} the signature declares
 	 * @return verification key
-	 * @throws IllegalStateException if no configured key has {@code keyId}
+	 * @throws NullPointerException  if {@code keyId} is {@code null}
+	 * @throws IllegalStateException if no configured key has {@code keyId} and
+	 *                               signs with {@code algorithm}, or a configured
+	 *                               key has no {@code kid} or shares another's
 	 */
-	public WebKey verificationKey(String keyId) {
-		if (keyId == null)
-			return issuerKey();
-
-		final var jwks = configuration().getJwks();
-		if (jwks != null)
-			for (final var jwk : jwks)
-				if (jwk != null //
-						&& keyId.equals(jwk.getKeyId()))
-					return jwk;
-
-		throw new IllegalStateException("No issuer signing key " + keyId);
+	public WebKey verificationKey(String keyId, Algorithm algorithm) {
+		final var jwk = findVerificationKey(configuration().getJwks(), keyId, algorithm);
+		if (jwk == null)
+			throw new IllegalStateException("No issuer signing key " + keyId);
+		return jwk;
 	}
 
 	/**
@@ -235,23 +253,111 @@ public class OidcIssuer {
 	 * </p>
 	 *
 	 * @return JWK Set document
+	 * @throws IllegalStateException if a configured key has no {@code kid} or
+	 *                               shares another's
 	 * @see <a href="https://www.rfc-editor.org/rfc/rfc7517">RFC 7517</a>
 	 */
 	public String publishedJwks() {
 		final List<WebKey> published = new ArrayList<>();
 
-		final var jwks = configuration().getJwks();
-		if (jwks != null)
-			for (final var jwk : jwks) {
-				if (jwk == null)
-					continue;
-
-				final var wellKnown = jwk.wellKnown();
-				if (wellKnown.getPublicKey() != null)
-					published.add(wellKnown);
-			}
+		for (final var jwk : keys(configuration().getJwks())) {
+			final var wellKnown = jwk.wellKnown();
+			if (wellKnown.getPublicKey() != null)
+				published.add(wellKnown);
+		}
 
 		return WebKey.asJwks(published);
+	}
+
+	/**
+	 * Resolves the key a provider signature is verified with, from a configured
+	 * key set.
+	 *
+	 * <p>
+	 * Shared by everything that checks a signature this provider made, so the
+	 * rules are applied once: the key is the one whose {@code kid} the signature
+	 * names exactly, and it must declare a signing algorithm equal to the one the
+	 * signature's header declares. An encryption key carrying the named
+	 * {@code kid} is not a candidate, and neither is a signing key for a different
+	 * algorithm. Since a {@code kid} is unique across the set, there is never a
+	 * second candidate to consider.
+	 * </p>
+	 *
+	 * <p>
+	 * Answers {@code null} rather than throwing when nothing matches, so each
+	 * caller reports a failed lookup in its own terms; a key set that breaks the
+	 * naming rules is a configuration fault, and throws for every caller alike.
+	 * </p>
+	 *
+	 * @param jwks      configured key set; {@code null} configures none
+	 * @param keyId     {@code kid} the signature names
+	 * @param algorithm {@code alg} the signature declares
+	 * @return verification key; {@code null} if no configured key matches
+	 * @throws NullPointerException  if {@code keyId} is {@code null}
+	 * @throws IllegalStateException if a configured key has no {@code kid} or
+	 *                               shares another's
+	 */
+	static WebKey findVerificationKey(Iterable<WebKey> jwks, String keyId, Algorithm algorithm) {
+		Objects.requireNonNull(keyId, "Missing kid");
+
+		for (final var jwk : keys(jwks)) {
+			final var keyAlgorithm = jwk.getAlgorithm();
+			if (keyId.equals(jwk.getKeyId()) //
+					&& isSigning(keyAlgorithm) //
+					&& keyAlgorithm.equals(algorithm))
+				return jwk;
+		}
+
+		return null;
+	}
+
+	/**
+	 * Reads a configured key set, checking that every key in it is named.
+	 *
+	 * <p>
+	 * A {@code null} entry is passed over, as it always has been, but still counts
+	 * toward the position a fault is reported at, so the position matches the
+	 * configuration it was read from.
+	 * </p>
+	 *
+	 * @param jwks configured key set; {@code null} configures none
+	 * @return every non-{@code null} key, in configured order
+	 * @throws IllegalStateException if a key has no {@code kid}, or has one an
+	 *                               earlier key already has
+	 */
+	static List<WebKey> keys(Iterable<WebKey> jwks) {
+		final List<WebKey> keys = new ArrayList<>();
+		if (jwks == null)
+			return keys;
+
+		final Set<String> keyIds = new HashSet<>();
+		var position = 0;
+		for (final var jwk : jwks) {
+			final var entry = position++;
+			if (jwk == null)
+				continue;
+
+			final var keyId = jwk.getKeyId();
+			if (keyId == null)
+				throw new IllegalStateException("Issuer key " + entry + " has no kid");
+			if (!keyIds.add(keyId))
+				throw new IllegalStateException("Issuer key " + entry + " repeats kid " + keyId);
+
+			keys.add(jwk);
+		}
+
+		return keys;
+	}
+
+	/**
+	 * Determines whether a key's algorithm is one it can sign with.
+	 *
+	 * @param algorithm key's {@code alg}; {@code null} if it declares none
+	 * @return true if the algorithm is for signing; else false
+	 */
+	private static boolean isSigning(Algorithm algorithm) {
+		return algorithm != null //
+				&& Use.SIGN.equals(algorithm.use);
 	}
 
 }

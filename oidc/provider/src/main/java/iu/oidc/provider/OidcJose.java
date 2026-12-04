@@ -71,8 +71,17 @@ import edu.iu.crypt.WebSignature;
  *
  * <p>
  * The signature header names the algorithm, the {@code typ}, and the issuer
- * key's {@code kid} when it has one. It does <em>not</em> carry the certificate
- * thumbprint or chain that {@link edu.iu.jwt.WebToken#sign(String,
+ * key's {@code kid}, always: an issuer key without a {@code kid} is refused
+ * rather than signed with, since what it signed could not be told apart from
+ * what any other key signed once a rotation puts a second key in the set
+ * &mdash; see {@link OidcIssuer}. The audience key's {@code kid} is named in
+ * the encryption header when it has one; that key is the client's, and naming
+ * it is the client's choice.
+ * </p>
+ *
+ * <p>
+ * The signature header does <em>not</em> carry the certificate thumbprint or
+ * chain that {@link edu.iu.jwt.WebToken#sign(String,
  * edu.iu.crypt.WebKey.Algorithm, WebKey) WebToken.sign} adds: a relying party
  * verifies what this provider issues against the JWK Set the discovery document
  * publishes, resolving the key by {@code kid}, so a chain in the header names a
@@ -90,17 +99,14 @@ public final class OidcJose {
 	 * @param issuerKey        provider's own signing key, whose
 	 *                         {@link WebKey#getAlgorithm() algorithm} signs
 	 * @return JWS compact serialization
-	 * @throws NullPointerException if the issuer key declares no algorithm
+	 * @throws NullPointerException if the issuer key declares no algorithm, or no
+	 *                              {@code kid}
 	 */
 	public static String sign(String serializedClaims, String type, WebKey issuerKey) {
 		final var algorithm = Objects.requireNonNull(issuerKey.getAlgorithm(), "Missing issuer key algorithm");
-		final var builder = WebSignature.builder(algorithm).compact().key(issuerKey).type(type);
-
-		final var keyId = issuerKey.getKeyId();
-		if (keyId != null)
-			builder.keyId(keyId);
-
-		return builder.sign(serializedClaims).compact();
+		final var keyId = Objects.requireNonNull(issuerKey.getKeyId(), "Missing issuer key kid");
+		return WebSignature.builder(algorithm).compact().key(issuerKey).type(type).keyId(keyId) //
+				.sign(serializedClaims).compact();
 	}
 
 	/**
@@ -161,7 +167,8 @@ public final class OidcJose {
 	 *                         content encryption key
 	 * @param encryption       content {@link Encryption}
 	 * @return JWE compact serialization
-	 * @throws NullPointerException if either key declares no algorithm
+	 * @throws NullPointerException if either key declares no algorithm, or the
+	 *                              issuer key declares no {@code kid}
 	 */
 	public static String signAndEncrypt(String serializedClaims, String type, WebKey issuerKey, WebKey audienceKey,
 			Encryption encryption) {

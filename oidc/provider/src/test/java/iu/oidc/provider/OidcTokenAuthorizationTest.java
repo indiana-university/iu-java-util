@@ -53,6 +53,7 @@ import org.junit.jupiter.api.Test;
 import edu.iu.IdGenerator;
 import edu.iu.crypt.WebKey;
 import edu.iu.crypt.WebKey.Algorithm;
+import edu.iu.crypt.WebSignature;
 import edu.iu.jwt.WebToken;
 import edu.iu.jwt.WebTokenBuilder;
 import edu.iu.oidc.IuOidcProviderMetadata;
@@ -175,14 +176,57 @@ public class OidcTokenAuthorizationTest {
 		assertEquals("Unreadable access token", e.getMessage());
 	}
 
+	/** Signs claims the way this provider would, naming whichever kid is asked. */
+	private static String signed(String claims, WebKey key, String keyId) {
+		final var builder = WebSignature.builder(key.getAlgorithm()).compact().key(key).type("at+jwt");
+		if (keyId != null)
+			builder.keyId(keyId);
+		return builder.sign(claims).compact();
+	}
+
 	@Test
 	void testATokenNamingNoKeyIsRefused() {
-		// nothing selects a candidate key, so nothing could verify it
-		final var unnamed = OidcJose.sign("{}", "at+jwt", WebKey.builder(Algorithm.ES256).ephemeral().build());
+		// nothing selects a candidate key, so nothing could verify it -- not even the
+		// key that actually signed it
+		final var unnamed = signed("{}", issuerKey, null);
 		final var provider = provider();
 		final var e = assertThrows(SecurityException.class,
 				() -> OidcTokenAuthorization.verify(unnamed, provider, ISSUER));
 		assertEquals("Access token names no signing key", e.getMessage());
+	}
+
+	@Test
+	void testATokenNamingAnEncryptionKeyIsRefused() {
+		// kids are unique across the whole key set, so a header can name an
+		// encryption key; that is not a key this provider signs with
+		final var encryptionKey = WebKey.builder(Algorithm.ECDH_ES).keyId(IdGenerator.generateId()).ephemeral()
+				.build();
+		final var token = signed("{}", issuerKey, encryptionKey.getKeyId());
+		final var provider = provider(List.of(issuerKey, encryptionKey));
+
+		final var e = assertThrows(SecurityException.class, () -> OidcTokenAuthorization.verify(token, provider, ISSUER));
+		assertEquals("Access token signing key is not published by this issuer", e.getMessage());
+	}
+
+	@Test
+	void testATokenDeclaringAnotherAlgorithmThanItsKeyIsRefused() {
+		// the named key signs ES256, so a header declaring ES384 under its kid can't
+		// have been signed by it
+		final var es384 = WebKey.builder(Algorithm.ES384).keyId(keyId).ephemeral().build();
+		final var token = signed("{}", es384, keyId);
+		final var provider = provider();
+
+		final var e = assertThrows(SecurityException.class, () -> OidcTokenAuthorization.verify(token, provider, ISSUER));
+		assertEquals("Access token signing key is not published by this issuer", e.getMessage());
+	}
+
+	@Test
+	void testAnUnnamedIssuerKeyIsAConfigurationFault() {
+		// a server fault, not a refused credential: nothing about the token is wrong
+		final var provider = provider(List.of(issuerKey, WebKey.builder(Algorithm.ES256).ephemeral().build()));
+		final var token = accessToken();
+		assertEquals("Issuer key 1 has no kid", assertThrows(IllegalStateException.class,
+				() -> OidcTokenAuthorization.verify(token, provider, ISSUER)).getMessage());
 	}
 
 	@Test
