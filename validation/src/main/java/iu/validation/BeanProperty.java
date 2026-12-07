@@ -31,6 +31,8 @@
  */
 package iu.validation;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Member;
 import java.lang.reflect.Method;
 import java.util.List;
 
@@ -45,11 +47,13 @@ import edu.iu.IuException;
  * </p>
  * 
  * @param name               property name
- * @param readMethod         accessor to invoke; any declaration of the property
- *                           will do, since they all dispatch virtually to the
- *                           same implementation. Null for a standalone
- *                           annotation target described by {@link ElementModel},
- *                           whose value is supplied rather than read, so
+ * @param reader             member to read the value through: the accessor of a
+ *                           getter or record component, or a public field that
+ *                           has no getter. Any declaration of an accessor will
+ *                           do, since they all dispatch virtually to the same
+ *                           implementation. Null for a standalone annotation
+ *                           target described by {@link ElementModel}, whose
+ *                           value is supplied rather than read, so
  *                           {@link #value(Object)} is never called for one
  * @param constraints        constraints on the property value itself, unioned
  *                           over every declaration in the type hierarchy
@@ -65,7 +69,7 @@ import edu.iu.IuException;
  * @param cascadeKeys        true if {@link jakarta.validation.Valid} is declared
  *                           on the key type argument
  */
-record BeanProperty(String name, Method readMethod, List<ConstraintDeclaration> constraints,
+record BeanProperty(String name, Member reader, List<ConstraintDeclaration> constraints,
 		List<ConstraintDeclaration> elementConstraints, List<ConstraintDeclaration> keyConstraints, boolean cascade,
 		boolean cascadeElements, boolean cascadeKeys) {
 
@@ -76,7 +80,10 @@ record BeanProperty(String name, Method readMethod, List<ConstraintDeclaration> 
 	 * @return property value; may be null
 	 */
 	Object value(Object bean) {
-		return IuException.uncheckedInvocation(() -> readMethod.invoke(bean));
+		if (reader instanceof Method method)
+			return IuException.uncheckedInvocation(() -> method.invoke(bean));
+		else
+			return IuException.unchecked(() -> ((Field) reader).get(bean));
 	}
 
 }

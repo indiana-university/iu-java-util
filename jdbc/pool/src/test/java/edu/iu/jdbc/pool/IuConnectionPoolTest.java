@@ -40,16 +40,28 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeoutException;
 import java.util.logging.Level;
 
+import javax.sql.ConnectionEvent;
+import javax.sql.ConnectionEventListener;
 import javax.sql.PooledConnection;
 
 import org.junit.jupiter.api.AfterEach;
@@ -61,6 +73,7 @@ import org.postgresql.util.PSQLException;
 import edu.iu.IdGenerator;
 import edu.iu.IuException;
 import edu.iu.IuParallelWorkloadController;
+import edu.iu.UnsafeConsumer;
 import edu.iu.UnsafeRunnable;
 import edu.iu.test.IuTestLogger;
 import iu.jdbc.pool.config.IuConnectionPoolConfiguration;
@@ -409,6 +422,189 @@ public class IuConnectionPoolTest {
 		final var pc = connectionPool.checkOut();
 		assertThrows(IllegalStateException.class, connectionPool::close);
 		assertThrows(SQLException.class, pc::getConnection);
+	}
+
+	/**
+	 * Stub {@link PooledConnection} that notifies registered listeners as a real
+	 * driver does: closing a logical connection fires
+	 * {@link ConnectionEventListener#connectionClosed(ConnectionEvent)}.
+	 */
+	private static class StubPooledConnection {
+		final List<ConnectionEventListener> listeners = new CopyOnWriteArrayList<>();
+		final PooledConnection pooledConnection = mock(PooledConnection.class);
+		final Connection connection = mock(Connection.class);
+		final Statement statement = mock(Statement.class);
+		final ResultSet resultSet = mock(ResultSet.class);
+
+		StubPooledConnection(UnsafeConsumer<StubPooledConnection> onQuery) throws SQLException {
+			doAnswer(i -> listeners.add(i.getArgument(0))).when(pooledConnection).addConnectionEventListener(any());
+			doAnswer(i -> listeners.remove(i.getArgument(0))).when(pooledConnection)
+					.removeConnectionEventListener(any());
+			when(pooledConnection.getConnection()).thenReturn(connection);
+			doAnswer(i -> {
+				fireClosed();
+				return null;
+			}).when(connection).close();
+			when(connection.createStatement()).thenReturn(statement);
+			when(statement.executeQuery("select 1")).then(i -> {
+				onQuery.accept(this);
+				return resultSet;
+			});
+			when(resultSet.next()).thenReturn(true, false);
+			when(resultSet.getObject(1)).thenReturn(1);
+		}
+
+		void fireClosed() {
+			final var event = new ConnectionEvent(pooledConnection);
+			listeners.forEach(l -> l.connectionClosed(event));
+		}
+
+		void fireError(SQLException e) {
+			final var event = new ConnectionEvent(pooledConnection, e);
+			listeners.forEach(l -> l.connectionErrorOccurred(event));
+		}
+	}
+
+	private void assertPoolState(int open, int reusable) {
+		final var state = connectionPool.toString();
+		assertTrue(state.contains("openConnections=" + open + ","), state);
+		assertTrue(state.contains("reusableConnections=" + reusable + ","), state);
+	}
+
+	@Test
+	public void testValidationDoesNotReturnConnectionToPool() throws Throwable {
+		when(config.getValidationQuery()).thenReturn("select 1");
+		final var stub1 = new StubPooledConnection(s -> {
+		});
+		final var stub2 = new StubPooledConnection(s -> {
+		});
+		when(factory.createPooledConnection()).thenReturn(stub1.pooledConnection, stub2.pooledConnection);
+
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.FINE, "jdbc-pool-open:" + descr + ":PT.*");
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.FINER, "jdbc-pool-valid:" + descr + ".*");
+		final var pc1 = connectionPool.checkOut();
+		assertSame(stub1.pooledConnection, pc1);
+		assertPoolState(1, 0);
+		IuTestLogger.assertExpectedMessages();
+
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.FINE, "jdbc-pool-open:" + descr + ":PT.*");
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.FINER, "jdbc-pool-valid:" + descr + ".*");
+		final var pc2 = connectionPool.checkOut();
+		assertSame(stub2.pooledConnection, pc2);
+		assertPoolState(2, 0);
+		IuTestLogger.assertExpectedMessages();
+
+		// borrower closes logical connection: returned once, reused without
+		// revalidation inside the validation interval
+		stub1.fireClosed();
+		assertPoolState(2, 1);
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.FINER, "jdbc-pool-reuse:" + descr + ":PT.*");
+		assertSame(pc1, connectionPool.checkOut());
+		assertPoolState(2, 0);
+
+		// duplicate return of a connection that is no longer lent is ignored
+		stub1.fireClosed();
+		stub1.fireClosed();
+		assertPoolState(2, 1);
+		stub2.fireClosed();
+		assertPoolState(2, 2);
+		verify(stub1.pooledConnection, never()).close();
+		verify(stub2.pooledConnection, never()).close();
+	}
+
+	@Test
+	public void testValidationAtReuseCountLimit() throws Throwable {
+		when(config.getValidationQuery()).thenReturn("select 1");
+		when(config.getMaxConnectionReuseCount()).thenReturn(1L);
+		final var stub = new StubPooledConnection(s -> {
+		});
+		when(factory.createPooledConnection()).thenReturn(stub.pooledConnection);
+
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.FINE, "jdbc-pool-open:" + descr + ":PT.*");
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.FINER, "jdbc-pool-valid:" + descr + ".*");
+		assertSame(stub.pooledConnection, connectionPool.checkOut());
+		verify(stub.pooledConnection, never()).close();
+		assertPoolState(1, 0);
+		IuTestLogger.assertExpectedMessages();
+
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.FINE, "jdbc-pool-retire:" + descr + ":1 .*");
+		stub.fireClosed();
+		verify(stub.pooledConnection).close();
+		assertPoolState(0, 0);
+	}
+
+	@Test
+	public void testValidationFailureDiscardsConnection() throws Throwable {
+		when(config.getValidationQuery()).thenReturn("select 1");
+		final var bad = new StubPooledConnection(s -> {
+			throw new SQLException("bad");
+		});
+		final var good = new StubPooledConnection(s -> {
+		});
+		when(factory.createPooledConnection()).thenReturn(bad.pooledConnection, good.pooledConnection);
+
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.FINE, "jdbc-pool-open:" + descr + ":PT.*");
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.FINE, "jdbc-pool-open:" + descr + ":PT.*");
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.FINER, "jdbc-pool-valid:" + descr + ".*");
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.INFO, "jdbc-pool-recoverable;.*",
+				SQLException.class);
+		assertSame(good.pooledConnection, connectionPool.checkOut());
+		verify(bad.pooledConnection, atLeastOnce()).close();
+		assertTrue(bad.listeners.isEmpty());
+		assertPoolState(1, 0);
+		good.fireClosed();
+		assertPoolState(1, 1);
+	}
+
+	@Test
+	public void testErrorEventDuringValidation() throws Throwable {
+		when(config.getValidationQuery()).thenReturn("select 1");
+		final var bad = new StubPooledConnection(s -> {
+			final var e = new SQLException("fatal");
+			s.fireError(e);
+			throw e;
+		});
+		final var good = new StubPooledConnection(s -> {
+		});
+		when(factory.createPooledConnection()).thenReturn(bad.pooledConnection, good.pooledConnection);
+
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.FINE, "jdbc-pool-open:" + descr + ":PT.*");
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.INFO, "jdbc-pool-error:" + descr + ":.*",
+				SQLException.class);
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.FINE, "jdbc-pool-open:" + descr + ":PT.*");
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.FINER, "jdbc-pool-valid:" + descr + ".*");
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.INFO, "jdbc-pool-recoverable;.*",
+				SQLException.class);
+		assertSame(good.pooledConnection, connectionPool.checkOut());
+		verify(bad.pooledConnection, atLeastOnce()).close();
+		assertTrue(bad.listeners.isEmpty());
+		assertPoolState(1, 0);
+		good.fireClosed();
+		assertPoolState(1, 1);
+	}
+
+	@Test
+	public void testErrorEventDuringSuccessfulValidation() throws Throwable {
+		when(config.getValidationQuery()).thenReturn("select 1");
+		final var bad = new StubPooledConnection(s -> s.fireError(new SQLException("fatal")));
+		final var good = new StubPooledConnection(s -> {
+		});
+		when(factory.createPooledConnection()).thenReturn(bad.pooledConnection, good.pooledConnection);
+
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.FINE, "jdbc-pool-open:" + descr + ":PT.*");
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.INFO, "jdbc-pool-error:" + descr + ":.*",
+				SQLException.class);
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.FINER, "jdbc-pool-valid:" + descr + ".*");
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.FINE, "jdbc-pool-open:" + descr + ":PT.*");
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.FINER, "jdbc-pool-valid:" + descr + ".*");
+		IuTestLogger.expect(IuConnectionPool.class.getName(), Level.INFO, "jdbc-pool-recoverable;.*",
+				SQLException.class);
+		assertSame(good.pooledConnection, connectionPool.checkOut());
+		verify(bad.pooledConnection, atLeastOnce()).close();
+		assertTrue(bad.listeners.isEmpty());
+		assertPoolState(1, 0);
+		good.fireClosed();
+		assertPoolState(1, 1);
 	}
 
 	@Test

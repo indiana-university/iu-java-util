@@ -192,7 +192,8 @@ final class DaoUtils {
 	 * Drivers are free to return whatever representation they please for a column —
 	 * any {@link Number} subtype for a numeric column, text for a character one — so
 	 * a value that already fits its target is returned untouched and anything else is
-	 * narrowed to it.
+	 * narrowed to it. Text parsed into an enum constant or a boolean is stripped of
+	 * trailing blanks first, as a fixed-width {@code CHAR(n)} column pads it.
 	 * </p>
 	 *
 	 * @param type  target type; may be primitive
@@ -203,12 +204,14 @@ final class DaoUtils {
 		if (value == null //
 				|| type.isInstance(value))
 			return value;
+		// text parsed into another type is read without the trailing blanks a
+		// fixed-width CHAR(n) column pads it with
 		if (type.isEnum())
-			return Enum.valueOf(type.asSubclass(Enum.class), value.toString());
+			return Enum.valueOf(type.asSubclass(Enum.class), value.toString().stripTrailing());
 		if (value instanceof Number number)
 			return number(type, number);
 		if (type == Boolean.class || type == boolean.class)
-			return value instanceof Boolean ? value : Boolean.valueOf(value.toString());
+			return value instanceof Boolean ? value : Boolean.valueOf(value.toString().stripTrailing());
 		if (type == Character.class || type == char.class)
 			return value.toString().isEmpty() ? null : value.toString().charAt(0);
 		return value;

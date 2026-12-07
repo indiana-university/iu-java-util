@@ -5,6 +5,11 @@
 # follow the format `feature/<some name>`. This workflow is intended to verify build and push API documentation. During workflow execution the branch will
 # be marked pending to prevent it from being merged. It must also complete successfully for the
 # job to be marked a success, therefore allowing the branch to be merged.
+#
+# A newer push to the same branch cancels a run still in progress.
+# Documentation is published to github_pages under docs/<branch> whenever the
+# compile step succeeds, even if tests fail, from a separate job that alone may
+# write to the repository.
 
 name: Ephemeral Branch
 
@@ -16,6 +21,13 @@ on:
 
 env:
   TZ: America/Indianapolis
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   verify:
@@ -43,17 +55,28 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
+    outputs:
+      documentation: ${{ steps.docs.outputs.documentation }}
+
     steps:
       - name: Create gitconfig
-        run: echo -n '${{ secrets.GITCONFIG }}' > /tmp/.gitconfig
+        env:
+          GITCONFIG: ${{ secrets.GITCONFIG }}
+        run: printf '%s' "$GITCONFIG" > /tmp/.gitconfig
 
       - name: Clone GitHub repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
         env:
           GIT_CONFIG_GLOBAL: /tmp/.gitconfig
 
       - name: Create maven settings.xml
-        run: echo -n '${{ secrets.MAVEN_SETTINGS }}' > /root/.m2/settings.xml
+        env:
+          MAVEN_SETTINGS: ${{ secrets.MAVEN_SETTINGS }}
+        run: |
+          mkdir -p /root/.m2
+          printf '%s' "$MAVEN_SETTINGS" > /root/.m2/settings.xml
 
       - name: Compile and Build Javadoc
         id: compile
@@ -77,7 +100,59 @@ jobs:
           name: logging-api-target
           path: logging/api/target/
 
-      - name: Publish Documentation
-        if: steps.compile.outcome == 'success'
+      - name: Package Documentation
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         run: |
+          find . -type d -regex '.*/\(apidocs\|jacoco\(-aggregate\)?\)' | cut -b3- | grep -v '^docs/' > /tmp/documentation.list || true
+          tar czf documentation.tar.gz -T /tmp/documentation.list
+
+      - name: Upload Documentation
+        id: upload-docs
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: documentation
+          if-no-files-found: error
+          retention-days: 1
+          path: documentation.tar.gz
+
+      - name: Record Documentation Upload
+        id: docs
+        if: ${{ !cancelled() && steps.upload-docs.outcome == 'success' }}
+        run: echo "documentation=uploaded" >> "$GITHUB_OUTPUT"
+
+  publish-docs:
+    name: Publish Documentation
+    needs: verify
+    if: ${{ !cancelled() && needs.verify.outputs.documentation == 'uploaded' }}
+    runs-on: [ Linux ]
+    container:
+      image: registry.docker.iu.edu/esas-build-test/esas-java-build
+      credentials:
+        username: ${{ secrets.TEST_REGISTRY_USERNAME }}
+        password: ${{ secrets.TEST_REGISTRY_PASSWORD }}
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Create gitconfig
+        env:
+          GITCONFIG: ${{ secrets.GITCONFIG }}
+        run: printf '%s' "$GITCONFIG" > /tmp/.gitconfig
+
+      - name: Clone GitHub repository
+        uses: actions/checkout@v7
+        env:
+          GIT_CONFIG_GLOBAL: /tmp/.gitconfig
+
+      - name: Download Documentation
+        uses: actions/download-artifact@v4
+        with:
+          name: documentation
+
+      - name: Publish Documentation
+        run: |
+          tar xzf documentation.tar.gz
+          rm documentation.tar.gz
           publish_docs

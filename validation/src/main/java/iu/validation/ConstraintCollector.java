@@ -37,7 +37,9 @@ import java.lang.reflect.AnnotatedElement;
 import java.lang.reflect.AnnotatedParameterizedType;
 import java.lang.reflect.AnnotatedType;
 import java.lang.reflect.Field;
+import java.lang.reflect.Member;
 import java.lang.reflect.Method;
+import java.lang.reflect.RecordComponent;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -61,11 +63,12 @@ final class ConstraintCollector {
 
 	private final String name;
 	private final Set<Method> accessors = new HashSet<>();
+	private final Set<Class<?>> fieldTypes = new HashSet<>();
 	private final List<ConstraintDeclaration> constraints = new ArrayList<>();
 	private final List<ConstraintDeclaration> elementConstraints = new ArrayList<>();
 	private final List<ConstraintDeclaration> keyConstraints = new ArrayList<>();
 
-	private Method readMethod;
+	private Member reader;
 	private boolean cascade;
 	private boolean cascadeElements;
 	private boolean cascadeKeys;
@@ -87,20 +90,66 @@ final class ConstraintCollector {
 	 * @param descriptor    property descriptor from {@code declaringType}
 	 */
 	void merge(Class<?> declaringType, PropertyDescriptor descriptor) {
-		final var read = descriptor.getReadMethod();
-		if (readMethod == null)
-			readMethod = read;
-
-		if (accessors.add(read)) {
-			cascade |= collect(read.getDeclaringClass(), read.getAnnotations(), constraints);
-			containerElements(read.getDeclaringClass(), read.getAnnotatedReturnType());
-		}
+		accessor(descriptor.getReadMethod());
 
 		final var write = descriptor.getWriteMethod();
 		if (write != null && accessors.add(write))
 			cascade |= collect(write.getDeclaringClass(), write.getAnnotations(), constraints);
 
 		field(declaringType);
+	}
+
+	/**
+	 * Merges a record component.
+	 *
+	 * <p>
+	 * A constraint written on a record component is propagated by the compiler to
+	 * the accessor, the private field, and the canonical constructor parameter,
+	 * each as its {@link java.lang.annotation.Target} permits. The component
+	 * itself, its accessor, and its field are all collected; the duplicates this
+	 * produces fail at the same path and are deduplicated when the result is
+	 * assembled.
+	 * </p>
+	 *
+	 * @param recordType record class declaring {@code component}
+	 * @param component  record component
+	 */
+	void merge(Class<?> recordType, RecordComponent component) {
+		cascade |= collect(recordType, component.getAnnotations(), constraints);
+		accessor(component.getAccessor());
+		field(recordType);
+	}
+
+	/**
+	 * Merges a public field.
+	 *
+	 * <p>
+	 * The field is read only if no getter declares the same property anywhere in
+	 * the type hierarchy, as JSON-B prefers a getter over a field for reading.
+	 * </p>
+	 *
+	 * @param field public instance field
+	 */
+	void merge(Field field) {
+		if (reader == null)
+			reader = field;
+		field(field.getDeclaringClass());
+	}
+
+	/**
+	 * Merges an accessor that reads the property, and makes it the reader in place
+	 * of a public field.
+	 *
+	 * @param read accessor
+	 */
+	private void accessor(Method read) {
+		if (reader == null || reader instanceof Field)
+			reader = read;
+
+		if (accessors.add(read)) {
+			cascade |= collect(read.getDeclaringClass(), read.getAnnotations(), constraints);
+			containerElements(read.getDeclaringClass(), read.getAnnotatedReturnType());
+		}
 	}
 
 	/**
@@ -121,14 +170,16 @@ final class ConstraintCollector {
 	 * one.
 	 *
 	 * <p>
-	 * Needs no guard against running twice: the hierarchy walk visits each type
-	 * once, and one type reports a given property name once, so this runs at most
-	 * once per declaring type.
+	 * Runs at most once per declaring type: a type can reach this both through a
+	 * getter or record component and through a public field of the same name.
 	 * </p>
 	 *
 	 * @param declaringType type currently being introspected
 	 */
 	private void field(Class<?> declaringType) {
+		if (!fieldTypes.add(declaringType))
+			return;
+
 		final Field field;
 		try {
 			field = declaringType.getDeclaredField(name);
@@ -236,7 +287,7 @@ final class ConstraintCollector {
 	 * @return constraint descriptor
 	 */
 	BeanProperty describe() {
-		return new BeanProperty(name, readMethod, //
+		return new BeanProperty(name, reader, //
 				List.copyOf(constraints), List.copyOf(elementConstraints), List.copyOf(keyConstraints), //
 				cascade, cascadeElements, cascadeKeys);
 	}

@@ -155,6 +155,7 @@ public class JsonProxyTest {
 		final var data2 = IuJson.wrap(IuJson.object().add("foo", "baz").build(), JsonBackedInterface.class);
 		final var data3 = IuJson.wrap(IuJson.object().add("foo", "baz").build(), JsonBackedInterface.class);
 		assertEquals("bar", data.getFoo());
+		// renders the wrapped document, values included: downstream code publishes it
 		assertEquals(foobar.toString(), IuJson.parse(data.toString()).toString());
 		assertEquals(foobar.hashCode(), data.hashCode());
 		assertNotEquals(data, data2);

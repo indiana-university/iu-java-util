@@ -332,6 +332,28 @@ public class IuLogHandlerTest extends IuLoggingTestCase {
 	}
 
 	@Test
+	public void testRejectsExcessiveNLimit() {
+		// rotate() visits every slot up to nLimit on each rotation, holding the
+		// cross-process lock; an unbounded value would loop ~2^31 times
+		final var property = "iu.logging.file.nLimit";
+		final var excessive = Integer.toString(IuLogHandler.MAX_FILE_N_LIMIT + 1);
+		try {
+			System.setProperty(property, excessive);
+			final var e = assertThrows(IllegalArgumentException.class, () -> {
+				try (final var logHandler = new IuLogHandler()) {
+					fail("expected " + property + " " + excessive + " to be rejected, got " + logHandler);
+				}
+			});
+			assertEquals("Invalid " + property + " " + excessive, e.getMessage());
+
+			System.setProperty(property, Integer.toString(IuLogHandler.MAX_FILE_N_LIMIT));
+			assertDoesNotThrow(() -> new IuLogHandler().close());
+		} finally {
+			System.getProperties().remove(property);
+		}
+	}
+
+	@Test
 	public void testFilePerApp() throws IOException {
 		final var app = IdGenerator.generateId();
 		final var env = mock(LogEnvironment.class);

@@ -35,9 +35,14 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -51,9 +56,11 @@ import static org.mockito.Mockito.when;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import edu.iu.IdGenerator;
 import edu.iu.IuIterable;
@@ -85,7 +92,9 @@ public class IuEntityDaoTest {
 
 	@BeforeEach
 	void setup() {
-		dao = mock(IuDao.class);
+		// default methods run as written, so a stub on loadBean(Class, Map) also
+		// answers the observed loadBean(Class, Map, boolean) a write reads through
+		dao = mock(IuDao.class, Mockito.CALLS_REAL_METHODS);
 	}
 
 	@Test
@@ -453,7 +462,7 @@ public class IuEntityDaoTest {
 		order.verify(edao).beforeInput(any(), eq(entity));
 		order.verify(entity).merge(input);
 		order.verify(edao).afterInput(any(), eq(entity));
-		order.verify(dao).saveBean(entity);
+		order.verify(dao).updateBean(entity);
 		order.verify(edao).afterMerge(any(), eq(entity));
 		verify(entity, never()).save(input);
 		verify(edao, never()).afterSave(any(), eq(entity));
@@ -480,14 +489,14 @@ public class IuEntityDaoTest {
 		final var id = IdGenerator.generateId();
 		final var other = IdGenerator.generateId();
 		assertThrows(IllegalArgumentException.class, () -> edao.merge(id, other));
-		verify(dao, never()).saveBean(any());
+		verify(dao, never()).updateBean(any());
 	}
 
 	@Test
 	void testMergeNoKey() {
 		final var edao = new StringConsumerDao();
 		assertThrows(NullPointerException.class, () -> edao.merge(null, new Object()));
-		verify(dao, never()).saveBean(any());
+		verify(dao, never()).updateBean(any());
 	}
 
 	@Test
@@ -499,7 +508,7 @@ public class IuEntityDaoTest {
 
 		final var edao = new StringConsumerDao();
 		assertThrows(EntityNotFoundException.class, () -> edao.merge(id, new Object()));
-		verify(dao, never()).saveBean(any());
+		verify(dao, never()).updateBean(any());
 	}
 
 	@Test
@@ -532,7 +541,7 @@ public class IuEntityDaoTest {
 		assertEquals(id, edao.merge(id));
 		verify(edao).merge(null, id);
 		verify(entity).merge(id);
-		verify(dao).saveBean(entity);
+		verify(dao).updateBean(entity);
 		verify(edao).afterMerge(any(), eq(entity));
 	}
 
@@ -565,6 +574,362 @@ public class IuEntityDaoTest {
 		verify(edao, never()).beforeDelete(entity);
 		verify(edao, never()).afterDelete(entity);
 		verify(dao, never()).deleteBean(entity);
+	}
+
+	@Test
+	void testDeleteOfARowDeletedSinceItWasReadIsQuiet() {
+		final var id = IdGenerator.generateId();
+		final var prop = IdGenerator.generateId();
+		final var entity = mock(Entity.class);
+		when(dao.getPrimaryKeyProperties(Entity.class)).thenReturn(IuIterable.iter(prop));
+		when(dao.loadBean(Entity.class, Map.of(prop, id))).thenReturn(entity);
+		doThrow(EntityNotFoundException.class).when(dao).deleteBean(entity);
+
+		final var edao = spy(new StringConsumerDao());
+		edao.delete(id);
+		verify(edao).beforeDelete(entity);
+		verify(edao, never()).afterDelete(entity);
+	}
+
+	@Test
+	void testMergeOfARowDeletedSinceItWasReadIsNotRecreated() {
+		final var prop = IdGenerator.generateId();
+		when(dao.getPrimaryKeyProperties(Entity.class)).thenReturn(IuIterable.iter(prop));
+		final var id = IdGenerator.generateId();
+		final var entity = mock(Entity.class);
+		when(dao.loadBean(Entity.class, Map.of(prop, id))).thenReturn(entity);
+		doThrow(EntityNotFoundException.class).when(dao).updateBean(entity);
+
+		final var edao = spy(new StringConsumerDao());
+		assertThrows(EntityNotFoundException.class, () -> edao.merge(id, new Object()));
+		verify(dao, never()).saveBean(any());
+		verify(dao, never()).getBeanInsert(any());
+		verify(edao, never()).afterMerge(any(), any());
+	}
+
+	@Test
+	void testWritesReadTheStoredRowObservedAndLoadDoesNot() {
+		final var prop = IdGenerator.generateId();
+		when(dao.getPrimaryKeyProperties(Entity.class)).thenReturn(IuIterable.iter(prop));
+		final var id = IdGenerator.generateId();
+		final var entity = mock(Entity.class);
+		when(dao.loadBean(Entity.class, Map.of(prop, id))).thenReturn(entity);
+
+		final var edao = new StringConsumerDao();
+		edao.load(id);
+		verify(dao).loadBean(Entity.class, Map.of(prop, id), false);
+		verify(dao, never()).loadBean(Entity.class, Map.of(prop, id), true);
+
+		edao.save(id, new Object());
+		edao.merge(id, new Object());
+		edao.delete(id);
+		verify(dao, times(3)).loadBean(Entity.class, Map.of(prop, id), true);
+	}
+
+	interface Sequenced extends Entity, SequencedEntity {
+	}
+
+	private class SequencedDao extends EntityDao<String, Object, Sequenced> {
+	}
+
+	@Test
+	void testSequencedEntityIsOrderedBySequenceNullsLast() {
+		final var a = mock(Sequenced.class);
+		final var b = mock(Sequenced.class);
+		final var c = mock(Sequenced.class);
+		final var d = mock(Sequenced.class);
+		when(a.getSeq()).thenReturn(2);
+		when(b.getSeq()).thenReturn(null);
+		when(c.getSeq()).thenReturn(0);
+		when(d.getSeq()).thenReturn(1);
+
+		final var sorted = new ArrayList<>(List.of(a, b, c, d));
+		sorted.sort(new SequencedDao().order());
+		assertEquals(List.of(c, d, a, b), sorted);
+	}
+
+	@Test
+	void testUnrelatedLookupFromAHookClearsTheParent() {
+		final var prop = IdGenerator.generateId();
+		when(dao.getPrimaryKeyProperties(Entity.class)).thenReturn(IuIterable.iter(prop));
+		final var id = IdGenerator.generateId();
+		final var entity = mock(Entity.class);
+		when(dao.loadBean(Entity.class, Map.of(prop, id))).thenReturn(entity);
+
+		final var unrelated = new StringConsumerDao();
+		final var edao = new StringConsumerDao() {
+			@Override
+			protected void afterLoad(Entity loaded) {
+				// strict binding: the active parent is rejected by an unrelated DAO
+				assertThrows(IllegalArgumentException.class, () -> unrelated.load(id));
+				// the documented idiom clears it for the one call
+				assertSame(entity, withParent(null, () -> unrelated.load(id)));
+			}
+		};
+		assertSame(entity, edao.load(id));
+	}
+
+	/**
+	 * Loads a parent row through a DAO whose {@link IuEntityDao#afterLoad} hook
+	 * runs the given callback, so the callback runs with that row as the active
+	 * parent.
+	 */
+	private Entity inHook(Consumer<Entity> hook) {
+		final var prop = IdGenerator.generateId();
+		when(dao.getPrimaryKeyProperties(Entity.class)).thenReturn(IuIterable.iter(prop));
+		final var id = IdGenerator.generateId();
+		final var parent = mock(Entity.class);
+		when(dao.loadBean(Entity.class, Map.of(prop, id))).thenReturn(parent);
+
+		final var edao = new StringConsumerDao() {
+			@Override
+			protected void afterLoad(Entity loaded) {
+				hook.accept(loaded);
+			}
+		};
+		assertSame(parent, edao.load(id));
+		return parent;
+	}
+
+	private static String unexpectedSearchParent(Object parent, Class<?> entityClass) {
+		return "unexpected parent " + parent + " for search of " + entityClass.getName()
+				+ "; wrap an unrelated lookup in withParent(null, ...)";
+	}
+
+	private static <T> List<T> list(Iterable<T> items) {
+		final var list = new ArrayList<T>();
+		items.forEach(list::add);
+		return list;
+	}
+
+	@Test
+	void testUnrelatedSearchFromAHookThrows() {
+		final var row = mock(Entity.class);
+		doReturn(List.of(row)).when(dao).searchBeans(Entity.class, Map.of());
+		final var unrelated = new StringConsumerDao();
+
+		final List<Iterable<Entity>> deferred = new ArrayList<>();
+		final var parent = inHook(p -> {
+			final var message = unexpectedSearchParent(p, Entity.class);
+			assertEquals(message, assertThrows(IllegalArgumentException.class,
+					() -> unrelated.search(Map.of(), IuEntityDao.Search.child())).getMessage());
+			assertEquals(message, assertThrows(IllegalArgumentException.class,
+					() -> unrelated.search(Map.of(), IuEntityDao.Search.filteredRange(e -> true, 0, 1)))
+					.getMessage());
+
+			// the deferred form captures the parent when called, throws when iterated
+			final var found = unrelated.search(Map.of());
+			assertEquals(message, assertThrows(IllegalArgumentException.class, () -> list(found)).getMessage());
+			deferred.add(found);
+		});
+
+		// still the captured parent, iterated after the hook has returned
+		assertEquals(unexpectedSearchParent(parent, Entity.class),
+				assertThrows(IllegalArgumentException.class, () -> list(deferred.get(0))).getMessage());
+
+		// rejected before anything is read
+		verify(dao, never()).searchBeans(any(), any(), anyBoolean(), anyInt());
+	}
+
+	@Test
+	void testUnrelatedSearchOfAnEmptyTableFromAHookThrows() {
+		doReturn(List.of()).when(dao).searchBeans(Entity.class, Map.of());
+		final var unrelated = new StringConsumerDao();
+		inHook(p -> assertEquals(unexpectedSearchParent(p, Entity.class), assertThrows(
+				IllegalArgumentException.class, () -> unrelated.search(Map.of(), IuEntityDao.Search.child()))
+				.getMessage()));
+		verify(dao, never()).searchBeans(any(), any(), anyBoolean(), anyInt());
+	}
+
+	@Test
+	void testUnrelatedSearchWhereFromAHookThrows() {
+		final var unrelated = new StringConsumerDao();
+		inHook(p -> assertEquals(unexpectedSearchParent(p, Entity.class),
+				assertThrows(IllegalArgumentException.class, () -> unrelated.searchWhere(IuIterable.iter("a = ?"),
+						IuIterable.iter("b"), IuEntityDao.Search.child())).getMessage()));
+		verify(dao, never()).getBeanQuery(any(), any(), any(Iterable.class));
+	}
+
+	/** A non-child DAO whose parent-driven search reads rows. */
+	private class SearchingDao extends StringConsumerDao {
+		@Override
+		protected List<Entity> search(Search<Entity> search) {
+			return search(Map.of(), search);
+		}
+	}
+
+	@Test
+	void testUnrelatedParentDrivenSearchFromAHookThrows() {
+		final var row = mock(Entity.class);
+		doReturn(List.of(row)).when(dao).searchBeans(Entity.class, Map.of());
+		final var unrelated = new SearchingDao();
+		inHook(p -> {
+			final var found = unrelated.search();
+			assertEquals(unexpectedSearchParent(p, Entity.class),
+					assertThrows(IllegalArgumentException.class, () -> list(found)).getMessage());
+		});
+		verify(dao, never()).searchBeans(any(), any(), anyBoolean(), anyInt());
+	}
+
+	@Test
+	void testUnrelatedDeleteChildrenFromAHookThrows() {
+		final var row = mock(Entity.class);
+		doReturn(List.of(row)).when(dao).searchBeans(Entity.class, Map.of());
+		final var unrelated = new SearchingDao();
+		inHook(p -> {
+			assertEquals(unexpectedSearchParent(p, Entity.class),
+					assertThrows(IllegalArgumentException.class, unrelated::delete).getMessage());
+			assertEquals(unexpectedSearchParent("other", Entity.class),
+					assertThrows(IllegalArgumentException.class, () -> unrelated.deleteChildren("other"))
+							.getMessage());
+		});
+		verify(dao, never()).deleteBean(any());
+	}
+
+	@Test
+	void testUnrelatedSearchFromAHookWithParentCleared() {
+		final var row = mock(Entity.class);
+		doReturn(List.of(row)).when(dao).searchBeans(Entity.class, Map.of());
+		final var where = mock(SqlQuery.class);
+		when(where.getResults()).thenReturn(List.of(row));
+		doReturn(where).when(dao).getBeanQuery(Entity.class, IuIterable.iter("a = ?"), IuIterable.iter("b"));
+
+		final var unrelated = new SearchingDao();
+		inHook(p -> IuEntityDao.withParent(null, () -> {
+			assertEquals(List.of(row), unrelated.search(Map.of(), IuEntityDao.Search.child()));
+			assertEquals(List.of(row), list(unrelated.search(Map.of())));
+			assertEquals(List.of(row), list(unrelated.search()));
+			assertEquals(List.of(row), unrelated.searchWhere(IuIterable.iter("a = ?"), IuIterable.iter("b"),
+					IuEntityDao.Search.child()));
+		}));
+	}
+
+	@Test
+	void testUnrelatedSearchOutsideAHookIsUnchanged() {
+		final var row = mock(Entity.class);
+		doReturn(List.of(row)).when(dao).searchBeans(Entity.class, Map.of());
+		final var where = mock(SqlQuery.class);
+		when(where.getResults()).thenReturn(List.of(row));
+		doReturn(where).when(dao).getBeanQuery(Entity.class, IuIterable.iter("a = ?"), IuIterable.iter("b"));
+		when(dao.getBeanKey(row)).thenReturn(Map.of("id", "r"));
+		when(dao.getPrimaryKeyProperties(Entity.class)).thenReturn(IuIterable.iter("id"));
+		doReturn(row).when(dao).loadBean(Entity.class, Map.of("id", "r"));
+
+		final var unrelated = new SearchingDao();
+		assertEquals(List.of(row), unrelated.search(Map.of(), IuEntityDao.Search.child()));
+		assertEquals(List.of(row), list(unrelated.search(Map.of())));
+		assertEquals(List.of(row), list(unrelated.search()));
+		assertEquals(List.of(row), unrelated.searchWhere(IuIterable.iter("a = ?"), IuIterable.iter("b"),
+				IuEntityDao.Search.child()));
+
+		unrelated.delete();
+		verify(dao).deleteBean(row);
+	}
+
+	interface ChildOf extends Entity, ChildEntity {
+	}
+
+	private class ChildOfDao extends EntityDao<String, Object, ChildOf> {
+	}
+
+	@Test
+	void testChildEntitySearchFromItsParentsHookFiltersByParent() {
+		final var a = mock(ChildOf.class);
+		final var b = mock(ChildOf.class);
+		doReturn(List.of(a, b)).when(dao).searchBeans(ChildOf.class, Map.of());
+		final var child = new ChildOfDao();
+
+		final var parent = inHook(p -> {
+			assertEquals(List.of(), child.search(Map.of(), IuEntityDao.Search.child()));
+			when(a.tryBinding(p)).thenReturn(true);
+			assertEquals(List.of(a), child.search(Map.of(), IuEntityDao.Search.child()));
+			assertEquals(List.of(a), list(child.search(Map.of())));
+		});
+		verify(b, times(3)).tryBinding(parent);
+	}
+
+	/** Declares the erased {@code tryBinding(Object, Object)} itself. */
+	private class ErasedBindingDao extends IuEntityDao<String, Object, Object> {
+		@Override
+		protected IuDao dao() {
+			return dao;
+		}
+
+		@Override
+		protected boolean tryBinding(Object parent, Object child) {
+			return parent == null || child.equals(parent + "'s");
+		}
+	}
+
+	/**
+	 * Overrides with the entity type, so javac declares a bridge method for the
+	 * erased signature.
+	 */
+	private class TypedBindingDao extends StringConsumerDao {
+		private final Entity accepted;
+
+		private TypedBindingDao(Entity accepted) {
+			this.accepted = accepted;
+		}
+
+		@Override
+		protected boolean tryBinding(Object parent, Entity child) {
+			return parent == null || child == accepted;
+		}
+	}
+
+	@Test
+	void testTypedTryBindingOverrideDeclaresABridge() throws NoSuchMethodException {
+		final var typed = TypedBindingDao.class.getDeclaredMethod("tryBinding", Object.class, Entity.class);
+		assertFalse(typed.isBridge());
+		assertTrue(TypedBindingDao.class.getDeclaredMethod("tryBinding", Object.class, Object.class).isBridge());
+		assertFalse(ErasedBindingDao.class.getDeclaredMethod("tryBinding", Object.class, Object.class).isBridge());
+	}
+
+	@Test
+	void testNonChildSearchFromAHookFiltersByTryBindingOverride() {
+		final var a = mock(Entity.class);
+		final var b = mock(Entity.class);
+		doReturn(List.of(a, b)).when(dao).searchBeans(Entity.class, Map.of());
+		final var where = mock(SqlQuery.class);
+		when(where.getResults()).thenReturn(List.of(b, a));
+		doReturn(where).when(dao).getBeanQuery(Entity.class, IuIterable.iter("a = ?"), IuIterable.iter("b"));
+
+		final var typed = new TypedBindingDao(a);
+		// declared on a superclass below IuEntityDao
+		final var inherited = new TypedBindingDao(b) {
+		};
+		inHook(p -> {
+			assertEquals(List.of(a), typed.search(Map.of(), IuEntityDao.Search.child()));
+			assertEquals(List.of(a), list(typed.search(Map.of())));
+			assertEquals(List.of(a), typed.searchWhere(IuIterable.iter("a = ?"), IuIterable.iter("b"),
+					IuEntityDao.Search.child()));
+			assertEquals(List.of(b), inherited.search(Map.of(), IuEntityDao.Search.child()));
+		});
+
+		// unchanged outside a hook
+		assertEquals(List.of(a, b), typed.search(Map.of(), IuEntityDao.Search.child()));
+	}
+
+	@Test
+	void testNonChildSearchFiltersByErasedTryBindingOverride() {
+		doReturn(List.of("p's", "q's")).when(dao).searchBeans(Object.class, Map.of());
+		final var edao = new ErasedBindingDao();
+		assertEquals(List.of("p's"), IuEntityDao.withParent("p", () -> edao.search(Map.of(), IuEntityDao.Search.child())));
+		assertEquals(List.of("p's", "q's"), edao.search(Map.of(), IuEntityDao.Search.child()));
+	}
+
+	@Test
+	void testOverridingOnlyBindDoesNotAdmitAParentToASearch() {
+		final var edao = new StringConsumerDao() {
+			@Override
+			protected void bind(Object parent, Entity child) {
+			}
+		};
+		assertEquals(unexpectedSearchParent("p", Entity.class), assertThrows(IllegalArgumentException.class,
+				() -> IuEntityDao.withParent("p", () -> edao.search(Map.of(), IuEntityDao.Search.child())))
+				.getMessage());
+		verify(dao, never()).searchBeans(any(), any(), anyBoolean(), anyInt());
 	}
 
 }

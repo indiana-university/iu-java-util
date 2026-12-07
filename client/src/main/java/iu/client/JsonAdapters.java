@@ -252,9 +252,10 @@ public final class JsonAdapters {
 		if (erased == Period.class)
 			return ParsingJsonAdapter.of(Period.class, Period::parse);
 		if (erased == SimpleTimeZone.class)
-			return TimeZoneJsonAdapter.INSTANCE;
+			return ParsingJsonAdapter.of(SimpleTimeZone.class, TimeZones::simpleTimeZone,
+					TimeZones::simpleTimeZoneId);
 		if (erased == TimeZone.class)
-			return TimeZoneJsonAdapter.INSTANCE;
+			return ParsingJsonAdapter.of(TimeZone.class, TimeZones::timeZone, TimeZone::getID);
 		if (erased == ZonedDateTime.class)
 			return ParsingJsonAdapter.of(ZonedDateTime.class, ZonedDateTime::parse,
 					DateTimeFormatter.ISO_ZONED_DATE_TIME::format);
@@ -366,12 +367,17 @@ public final class JsonAdapters {
 				else
 					valueAdapter = a -> BasicJsonAdapter.INSTANCE;
 
+			// key and value types are Map's own arguments as type supplies them, not
+			// type's arguments by position: MyMap<V> extends HashMap<String, V> has
+			// key String and value V's argument
+			final var mapArguments = GenericTypes.typeArguments(type, Map.class);
+
 			// a key is a JSON name, not a value: it converts through the key type's
 			// built-in text conversion, never through valueAdapter
 			final Type keyType;
 			final IuJsonAdapter keys;
 			if (type instanceof ParameterizedType) {
-				keyType = ((ParameterizedType) type).getActualTypeArguments()[0];
+				keyType = bounded(mapArguments[0]);
 				keys = keyAdapter.apply(keyType);
 			} else {
 				keyType = Object.class;
@@ -397,13 +403,25 @@ public final class JsonAdapters {
 				factory = null;
 
 			if (factory != null) {
-				final var adapter = new JsonObjectAdapter(keys, valueAdapter.apply(GenericTypes.item(type)), factory);
+				final var adapter = new JsonObjectAdapter(keys, valueAdapter.apply(bounded(mapArguments[1])), factory);
 				adapter.scope = scope;
 				return adapter;
 			}
 		}
 
 		throw new UnsupportedOperationException("Unsupported for JSON conversion: " + type);
+	}
+
+	/**
+	 * Replaces a type variable or wildcard by its upper bound, as
+	 * {@link #adapt(Type, Function, Function, ItemScope)} converts one.
+	 *
+	 * @param type type argument
+	 * @return {@code type}'s upper bound if it names one; else {@code type}
+	 */
+	private static Type bounded(Type type) {
+		final var bound = GenericTypes.bound(type);
+		return bound == null ? type : bound;
 	}
 
 	private static <A extends JsonArrayAdapter<?, ?>> A scoped(A adapter, ItemScope scope) {

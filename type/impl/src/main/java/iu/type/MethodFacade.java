@@ -115,7 +115,29 @@ final class MethodFacade<D, R> extends ExecutableBase<D, R, Method> implements I
 			return returnType.autoboxClass().cast(chain.invoke(obj, args,
 					context -> IuException.checkedInvocation(() -> annotatedElement.invoke(obj, context.getParameters()))));
 
-		return IuException.checkedInvocation(() -> returnType.autoboxClass().cast(annotatedElement.invoke(obj, args)));
+		return invoke(obj, args);
+	}
+
+	/**
+	 * Invokes the method directly, without interceptors.
+	 *
+	 * <p>
+	 * For container invocations that are not business method invocations, e.g.,
+	 * resource injection and lifecycle callbacks, which Jakarta Interceptors does
+	 * not intercept with {@code @AroundInvoke}. As with
+	 * {@link #exec(Object...)}, the method is invoked virtually: an instance whose
+	 * class overrides the method runs the override.
+	 * </p>
+	 *
+	 * @param target    instance to invoke the method on; ignored for a static
+	 *                  method
+	 * @param arguments argument values
+	 * @return return value
+	 * @throws Exception from the method
+	 */
+	R invoke(Object target, Object... arguments) throws Exception {
+		checkSealed();
+		return IuException.checkedInvocation(() -> returnType.autoboxClass().cast(annotatedElement.invoke(target, arguments)));
 	}
 
 }

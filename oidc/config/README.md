@@ -24,7 +24,11 @@ Relying party registrations are read through `IuOidcClientSource`, which is equa
 
 ### `IuOidcProviderConfiguration` — the provider itself
 
-Returned from `IuOidcProviderReference.getConfiguration()`, and the one binding with no default. `getMetadata()` is the discovery document, published verbatim; its `issuer` is the base URI every one of the provider's own endpoints is built from, so advertising an issuer the deployment isn't reachable at breaks authentication, not just discovery. `getJwks()` are the provider's signing keys, in preference order: a key's `alg` selects it, the first signing key is used when no algorithm is called for, and the signature algorithms discovery advertises are derived from them. Three lifetimes default and may be overridden: `authorization_code_time_to_live` (one minute), `access_token_time_to_live` (fifteen minutes), and `refresh_token_time_to_live` (twelve hours, which should not outlast the authentication it descends from).
+Returned from `IuOidcProviderReference.getConfiguration()`, and the one binding with no default. `getMetadata()` is the discovery document, published verbatim; its `issuer` is the base URI every one of the provider's own endpoints is built from, so advertising an issuer the deployment isn't reachable at breaks authentication, not just discovery. `getJwks()` are the provider's signing keys, in preference order: a key's `alg` selects it, the first signing key is used when no algorithm is called for, and the signature algorithms discovery advertises are derived from them. Every key must have a `kid`, unique across the whole set — signing and encryption keys alike — because the provider names it in the header of everything it signs and verifies its own signatures by exact `kid` and `alg`, as OpenID Connect Core 1.0 §10.1 requires of a key set holding more than one key; a key without one, or sharing another's, is refused as a configuration fault. To rotate, add the new key with a distinct `kid` ahead of the old one and keep the old one until everything it signed has expired — the refresh token lifetime is the longest. Three lifetimes default and may be overridden: `authorization_code_time_to_live` (one minute), `access_token_time_to_live` (fifteen minutes), and `refresh_token_time_to_live` (twelve hours, which should not outlast the authentication it descends from).
+
+The data store bound for grants holds, beside each authorization code and refresh token that belongs to a line of descent, a small family record naming that line, written before the grant and expiring with it. It is what lets a replay racing a legitimate redemption revoke every code and refresh token descending from the same authorization, so size the store for two entries per outstanding grant rather than one.
+
+**Upgrading to 7.1.1.** A key set with any key lacking a `kid`, or two keys sharing one, now fails wherever the provider reads it; give every key a distinct `kid` before upgrading. Authorization codes and refresh tokens signed before the upgrade by a key without a `kid` name no key and no longer redeem, so each user holding one re-authenticates once.
 
 ### `IuOidcAuthenticatedPrincipal` — who authenticated
 
@@ -99,7 +103,7 @@ Each endpoint is selected by the `redirect_uri` an authorization request repeats
 - **Tokens.** `alg` signs, and `enc` with `encryptJwk` encrypts, the ID token issued to the endpoint.
 - **Resources.** The requested `resource` selects among `getResources()`, and the scopes the matching entries declare are what the request may ask for. The entry with no `uri` is the one a request naming no resource matches.
 - **Access.** `getAccessRoles()` names the identity roles that entitle an end user to a token from the endpoint at all. `null` or empty admits no one, and `ALL` admits anyone.
-- **Impersonation.** `getBackdoorRoles()` names the identity roles that entitle the holder of an `actor_token` to request another principal's token by RFC 8693 token exchange. `null` or empty refuses everyone, `ALL` opens it to anyone, and a production deployment refuses every exchange before reading it.
+- **Impersonation.** `getBackdoorRoles()` names the identity roles that entitle the holder of an `actor_token` to request another principal's token by RFC 8693 token exchange. `null` or empty refuses everyone, `ALL` is not a wildcard here and is ignored so impersonation is never open to anyone, and a production deployment refuses every exchange before reading it.
 
 ### Lifecycle
 
@@ -107,7 +111,7 @@ Everything in a registration lives and dies with its parent: endpoints with thei
 
 **Authorization records** are owned by the endpoint that lists them.
 
-- **Public and closed endpoints.** An endpoint with no record accepts nothing, not even a public request with no credential. A record that carries no key is what registers an endpoint as public.
+- **Public and closed endpoints.** An endpoint with no record accepts nothing, not even a public request with no credential. A record that carries no key is what registers an endpoint as public. A client is public or confidential, never both: one registering a keyed record and a keyless record, on the same endpoint or on two of its endpoints, is refused at both the authorization and token endpoints, since the keyless record would accept a request presenting no credential from a client registered to present one.
 - **Rotation.** An endpoint tries its records in order, and the first that accepts the presented credential wins. Rotate by adding the new record ahead of the old one on each endpoint that should honor it, and letting the old one reach `expires`. An expired record is skipped rather than refused, so rotation needs no change to the client itself.
 - **Revocation.** Takes effect when the client's cached registration does. Revoking or expiring a record invalidates that one client's cache entry.
 - **Key material.** A credential honored by several endpoints is a record on each of them. An implementation that wants to manage one key in one place keeps its own identity for it and expands it per endpoint when it assembles the registration.

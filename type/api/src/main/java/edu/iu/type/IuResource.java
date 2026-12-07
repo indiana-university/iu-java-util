@@ -80,11 +80,22 @@ public interface IuResource<T> extends Supplier<T> {
 
 	/**
 	 * Performs post-construct logic for a shared resource.
+	 *
+	 * <p>
+	 * Invokes the {@code @PostConstruct} methods of the resource instance once
+	 * each, superclass methods first, as {@link IuType#destroy(Object)} does for
+	 * {@code @PreDestroy}.
+	 * </p>
 	 */
 	void postConstruct();
 
 	/**
 	 * Performs pre-destroy logic for a shared resource.
+	 *
+	 * <p>
+	 * Invokes the {@code @PreDestroy} methods of the resource instance once each,
+	 * superclass methods first.
+	 * </p>
 	 */
 	void preDestroy();
 

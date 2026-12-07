@@ -147,7 +147,14 @@ public class IuConnectionPool implements ConnectionEventListener, AutoCloseable 
 
 	/**
 	 * Checks out a {@link PooledConnection}.
-	 * 
+	 *
+	 * <p>
+	 * The connection is validated, if due, before it is marked as lent; see
+	 * {@link #reuseOrClose(PooledConnection)}. A connection that fails validation,
+	 * or that is discarded by {@link #connectionErrorOccurred(ConnectionEvent)}
+	 * during validation, is closed and never lent.
+	 * </p>
+	 *
 	 * @return {@link PooledConnection}
 	 * @throws SQLException if the connection fails due to a database error
 	 */
@@ -233,10 +240,16 @@ public class IuConnectionPool implements ConnectionEventListener, AutoCloseable 
 						}
 					}
 
+					synchronized (openConnections) {
+						// connectionErrorOccurred may have discarded the connection during validation
+						if (openConnections.get(holder.pooledConnection) != holder)
+							throw new SQLException("jdbc-pool-discarded:" + descr + ":" + holder.pooledConnection);
+						holder.usageStarted(scheduleAbandonedConnectionReaper(holder));
+					}
+
 					if (error != null)
 						LOG.log(Level.INFO, error, () -> "jdbc-pool-recoverable; " + this);
 
-					holder.usageStarted(scheduleAbandonedConnectionReaper(holder));
 					return holder.pooledConnection;
 
 				} finally {
@@ -262,14 +275,26 @@ public class IuConnectionPool implements ConnectionEventListener, AutoCloseable 
 	/**
 	 * Indicates that a {@link PooledConnection} is no longer in use by the
 	 * application and may potentially be reused.
-	 * 
+	 *
+	 * <p>
+	 * Only a connection currently lent by {@link #checkOut()} is returned to the
+	 * pool. A connection that is open but not lent is ignored: this is the case
+	 * when {@link #connectionClosed(ConnectionEvent)} fires as the validation query
+	 * closes its logical connection during {@link #checkOut()}, and when a
+	 * connection is returned more than once. Returning such a connection to the
+	 * reusable queue would lend one physical connection to two callers.
+	 * </p>
+	 *
 	 * @param pooledConnection {@link PooledConnection} obtained from
 	 *                         {@link #checkOut()}
 	 * @throws SQLException if an error occurs attempting to close a non-reusable
 	 *                      connection
 	 */
 	protected void reuseOrClose(PooledConnection pooledConnection) throws SQLException {
-		final var holder = openConnections.get(pooledConnection);
+		final PooledConnectionHolder holder;
+		synchronized (openConnections) {
+			holder = openConnections.get(pooledConnection);
+		}
 		if (holder == null) {
 			final var error = IuException.suppress(null, () -> closePooledConnection(pooledConnection));
 			LOG.log(Level.INFO, error,
@@ -277,7 +302,8 @@ public class IuConnectionPool implements ConnectionEventListener, AutoCloseable 
 			return;
 		}
 
-		holder.usageComplete();
+		if (!holder.usageComplete())
+			return;
 
 		final var count = holder.getUsageCount();
 		if (closed || //

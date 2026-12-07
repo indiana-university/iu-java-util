@@ -280,6 +280,32 @@ public class ClientAuthenticatorTest {
 	}
 
 	@Test
+	void testAClientIsEitherPublicOrConfidentialNeverBoth() {
+		final var unregistered = mock(IuOidcClientEndpoint.class);
+		when(unregistered.getAuthorizations()).thenReturn(null);
+
+		// one or the other, alone or across endpoints, with nulls skipped
+		ClientAuthenticator.requireUnmixed(Arrays.asList(null, unregistered, endpoint(authorization(null)),
+				endpoint(Arrays.asList(null, authorization(null)))));
+		ClientAuthenticator.requireUnmixed(
+				List.of(endpoint(authorization(secretKey("hunter2"))), endpoint(authorization(secretKey("x")))));
+		ClientAuthenticator.requireUnmixed(List.of());
+
+		// both on one endpoint
+		assertEquals("Client registration mixes public and confidential authorization",
+				assertThrows(IllegalStateException.class, () -> ClientAuthenticator.requireUnmixed(List.of(
+						endpoint(Arrays.asList(authorization(secretKey("hunter2")), authorization(null))))))
+						.getMessage());
+
+		// and across two, where a request not bound by redirect_uri may reach either;
+		// an expired record still counts, so the refusal doesn't come and go with it
+		final var expired = authorization(null);
+		when(expired.getExpires()).thenReturn(Instant.now().minusSeconds(1L));
+		assertThrows(IllegalStateException.class, () -> ClientAuthenticator.requireUnmixed(
+				List.of(endpoint(authorization(secretKey("hunter2"))), endpoint(expired))));
+	}
+
+	@Test
 	void testAPublicRegistrationRefusesACredential() {
 		final var endpoint = endpoint(authorization(null));
 		assertEquals("Client presented a credential but is registered public", assertThrows(SecurityException.class,

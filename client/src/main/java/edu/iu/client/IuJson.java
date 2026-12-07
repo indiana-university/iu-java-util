@@ -126,6 +126,15 @@ public class IuJson {
 
 	/**
 	 * Wraps a JSON object in a java interface.
+	 *
+	 * <p>
+	 * The proxy's {@link Object#toString() toString()} renders the JSON object it
+	 * wraps, every value included, and downstream code relies on it to publish the
+	 * document. A proxy wrapping secrets &mdash; a configuration interface bound to
+	 * a Vault secret, a credential, a token &mdash; therefore exposes them wherever
+	 * it is converted to a string: do not log it, concatenate it into a message, or
+	 * include it in an exception.
+	 * </p>
 	 * 
 	 * @param <T>             target interface type
 	 * @param value           value
@@ -138,6 +147,15 @@ public class IuJson {
 
 	/**
 	 * Wraps a JSON object in a java interface.
+	 *
+	 * <p>
+	 * The proxy's {@link Object#toString() toString()} renders the JSON object it
+	 * wraps, every value included, and downstream code relies on it to publish the
+	 * document. A proxy wrapping secrets &mdash; a configuration interface bound to
+	 * a Vault secret, a credential, a token &mdash; therefore exposes them wherever
+	 * it is converted to a string: do not log it, concatenate it into a message, or
+	 * include it in an exception.
+	 * </p>
 	 * 
 	 * @param <T>             target interface type
 	 * @param value           value
@@ -155,6 +173,15 @@ public class IuJson {
 	/**
 	 * Wraps a JSON object in a java interface, reading property names in a
 	 * specific format.
+	 *
+	 * <p>
+	 * The proxy's {@link Object#toString() toString()} renders the JSON object it
+	 * wraps, every value included, and downstream code relies on it to publish the
+	 * document. A proxy wrapping secrets &mdash; a configuration interface bound to
+	 * a Vault secret, a credential, a token &mdash; therefore exposes them wherever
+	 * it is converted to a string: do not log it, concatenate it into a message, or
+	 * include it in an exception.
+	 * </p>
 	 *
 	 * @param <T>                target interface type
 	 * @param value              value
@@ -179,6 +206,15 @@ public class IuJson {
 	 * <p>
 	 * A getter converts its property on first call; {@link #unwrap(Object)}
 	 * returns the object indexed, or one generated from the properties' values.
+	 * </p>
+	 *
+	 * <p>
+	 * The proxy's {@link Object#toString() toString()} renders the JSON object it
+	 * wraps, every value included, and downstream code relies on it to publish the
+	 * document. A proxy wrapping secrets &mdash; a configuration interface bound to
+	 * a Vault secret, a credential, a token &mdash; therefore exposes them wherever
+	 * it is converted to a string: do not log it, concatenate it into a message, or
+	 * include it in an exception.
 	 * </p>
 	 *
 	 * @param <T>                target interface type

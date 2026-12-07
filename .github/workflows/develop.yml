@@ -1,17 +1,34 @@
 # Description
 # -----------
-# This workflow is intended to run anytime there is a push on a `develop` branch. 
+# Builds and verifies `develop`, or any `develop*` branch, and deploys its Maven
+# artifacts. Runs on every push, or on demand. Runs on the same branch never
+# overlap, so snapshots and documentation publish in push order; a push made
+# while another run is already waiting replaces that waiting run.
+#
+# The first Maven step compiles and builds javadoc; the second runs the tests
+# and coverage checks and deploys, deferring every upload until all modules
+# pass. Documentation is published to github_pages under docs/<branch> whenever
+# the first step succeeds, even if tests fail, from a separate job that alone
+# may write to the repository.
 
 name: Develop Branch
 
 on:
   push:
-    branches: 
-    - develop*
+    branches:
+      - develop*
+
   workflow_dispatch:
 
 env:
   TZ: America/Indianapolis
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   deploy:
@@ -39,24 +56,35 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
+    outputs:
+      documentation: ${{ steps.docs.outputs.documentation }}
+
     steps:
       - name: Create gitconfig
-        run: echo -n '${{ secrets.GITCONFIG }}' > /tmp/.gitconfig
+        env:
+          GITCONFIG: ${{ secrets.GITCONFIG }}
+        run: printf '%s' "$GITCONFIG" > /tmp/.gitconfig
 
       - name: Clone GitHub repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
         env:
           GIT_CONFIG_GLOBAL: /tmp/.gitconfig
 
       - name: Create maven settings.xml
-        run: echo -n '${{ secrets.MAVEN_SETTINGS }}' > /root/.m2/settings.xml
+        env:
+          MAVEN_SETTINGS: ${{ secrets.MAVEN_SETTINGS }}
+        run: |
+          mkdir -p /root/.m2
+          printf '%s' "$MAVEN_SETTINGS" > /root/.m2/settings.xml
 
       - name: Compile and Build Javadoc
         id: compile
         run: |
           mvn clean verify -DskipTests -U --batch-mode
 
-      - name: Verify Test Coverage
+      - name: Verify and Deploy
         env:
           POSTGRES_HOST: postgres
           POSTGRES_PORT: 5432
@@ -64,13 +92,61 @@ jobs:
           POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
           TZ: America/Indiana/Indianapolis
         run: |
-          mvn verify -Dmaven.javadoc.skip --batch-mode
-          
-      - name: Deploy Artifacts
+          mvn deploy -DdeployAtEnd=true --batch-mode
+
+      - name: Package Documentation
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         run: |
-          mvn deploy -DskipTests --batch-mode
+          find . -type d -regex '.*/\(apidocs\|jacoco\(-aggregate\)?\)' | cut -b3- | grep -v '^docs/' > /tmp/documentation.list || true
+          tar czf documentation.tar.gz -T /tmp/documentation.list
+
+      - name: Upload Documentation
+        id: upload-docs
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: documentation
+          if-no-files-found: error
+          retention-days: 1
+          path: documentation.tar.gz
+
+      - name: Record Documentation Upload
+        id: docs
+        if: ${{ !cancelled() && steps.upload-docs.outcome == 'success' }}
+        run: echo "documentation=uploaded" >> "$GITHUB_OUTPUT"
+
+  publish-docs:
+    name: Publish Documentation
+    needs: deploy
+    if: ${{ !cancelled() && needs.deploy.outputs.documentation == 'uploaded' }}
+    runs-on: [ Linux ]
+    container:
+      image: registry.docker.iu.edu/esas-build-prod/esas-java-build
+      credentials:
+        username: ${{ secrets.REGISTRY_USERNAME }}
+        password: ${{ secrets.REGISTRY_PASSWORD }}
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Create gitconfig
+        env:
+          GITCONFIG: ${{ secrets.GITCONFIG }}
+        run: printf '%s' "$GITCONFIG" > /tmp/.gitconfig
+
+      - name: Clone GitHub repository
+        uses: actions/checkout@v7
+        env:
+          GIT_CONFIG_GLOBAL: /tmp/.gitconfig
+
+      - name: Download Documentation
+        uses: actions/download-artifact@v4
+        with:
+          name: documentation
 
       - name: Publish Documentation
-        if: steps.compile.outcome == 'success'
         run: |
+          tar xzf documentation.tar.gz
+          rm documentation.tar.gz
           publish_docs

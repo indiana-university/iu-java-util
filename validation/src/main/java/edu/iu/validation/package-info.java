@@ -58,19 +58,50 @@
  * <h2>What is validated</h2>
  * 
  * <p>
- * Bean properties are discovered exactly as
- * {@code edu.iu.client.IuJsonAdapter} discovers them for JSON binding &mdash;
- * the full interface and superclass hierarchy, nearest declaration winning on
- * name collision &mdash; so the set of validated properties always matches the
- * set of serialized properties. Constraints are honored on the read method, the
- * write method, and the backing field.
+ * Bean properties are the members JSON-B reads under its default visibility,
+ * found across the full interface and superclass hierarchy: public getters,
+ * record components, and public instance fields that are not
+ * {@code transient}, a getter or record accessor being read in preference to a
+ * field of the same name. JSON-B binding annotations are not consulted.
  * </p>
- * 
+ *
+ * <p>
+ * Constraints are honored on the record component, the read method, the write
+ * method, and the backing field, and are <em>unioned</em> across every
+ * declaration in the hierarchy rather than resolved to the nearest one, because
+ * Jakarta Validation constraints are additive: a rule on an interface method and
+ * another on the implementing method both apply. A rule declared more than once
+ * that fails at the same path is reported once.
+ * </p>
+ *
+ * <p>
+ * Values are read through public members without suppressing access checks, so
+ * a validated type must be public and in a package exported to
+ * {@code iu.util.validation}.
+ * </p>
+ *
+ * <p>
+ * {@link java.util.Optional} is not unwrapped by default, as the specification
+ * defines it: a constraint declared on an {@code Optional} property or target
+ * applies to the {@code Optional} itself, so {@code @NotNull Optional<String>}
+ * accepts {@link java.util.Optional#empty()} and rejects only a null reference.
+ * A constraint on its type argument sees the contained value, or null for an
+ * empty Optional, so {@code Optional<@NotBlank String>} rejects
+ * {@link java.util.Optional#empty()}.
+ * </p>
+ *
  * <p>
  * {@link jakarta.validation.Valid} cascades into a property value. Cascading
  * descends {@link java.lang.Iterable}, arrays, {@link java.util.Map} keys and
  * values, and {@link java.util.Optional}. Object graph cycles terminate on
  * instance identity rather than overflowing the stack.
+ * </p>
+ *
+ * <p>
+ * A numeric constraint reports a violation for a value with no finite decimal
+ * value rather than throwing: NaN, and text that is not a decimal numeral, fail
+ * every numeric constraint, while an infinity is ordered beyond every bound and
+ * fails {@link jakarta.validation.constraints.Digits}.
  * </p>
  * 
  * <h2>Standalone annotation targets</h2>

@@ -70,14 +70,39 @@
  * <p>
  * Within an interceptor class, a superclass's {@code @AroundInvoke} (or
  * {@code @AroundConstruct}) method runs before its subclass's, unless
- * overridden. One interceptor instance exists per target instance, and is
- * destroyed with it by {@link edu.iu.type.IuType#destroy(Object)}. Lifecycle
- * callbacks ({@code @PostConstruct}, {@code @PreDestroy}) are never intercepted,
- * and {@code @AroundConstruct} declared by a target class has no effect.
- * Interceptor bindings ({@code @InterceptorBinding}, {@code @Priority}) and
- * {@code @AroundTimeout} are not supported. An invalid interceptor method
- * (static, wrong signature, or more than one per class) fails the invocation
- * with {@link java.lang.IllegalArgumentException}.
+ * overridden. Overriding follows the Java Language Specification: a
+ * package-private method is overridden only by a method declared in the same
+ * package, by the same class loader. One interceptor instance exists per
+ * target instance; its own no-argument {@code @PostConstruct} methods run when
+ * it is created, and its {@code @PreDestroy} methods run when the target is
+ * destroyed by {@link edu.iu.type.IuType#destroy(Object)}.
+ * </p>
+ * <p>
+ * Only business methods are intercepted. Static methods, private methods, and
+ * lifecycle callbacks ({@code @PostConstruct}, {@code @PreDestroy}) are never
+ * intercepted, nor is {@link edu.iu.type.IuProperty#get(Object)} or
+ * {@link edu.iu.type.IuProperty#set(Object, Object)} when the container
+ * injects or clears a {@code @Resource}. {@code @AroundConstruct} declared by a
+ * target class has no effect. Interceptor bindings
+ * ({@code @InterceptorBinding}, {@code @Priority}) and {@code @AroundTimeout}
+ * are not supported.
+ * </p>
+ * <p>
+ * Lifecycle callback interceptor methods, i.e., {@code @PostConstruct} or
+ * {@code @PreDestroy} methods of an interceptor class that take an
+ * {@code InvocationContext} to intercept the target's lifecycle, are not
+ * supported. An interceptor class that declares one, or an invalid interceptor
+ * method (static, wrong signature, or more than one per class), fails the
+ * invocation or construction it applies to with
+ * {@link java.lang.IllegalArgumentException}.
+ * </p>
+ * <p>
+ * Lifecycle callbacks run superclass methods first, and
+ * {@link edu.iu.type.IuType#destroy(Object)} invokes each {@code @PreDestroy}
+ * method declared by the class and its superclasses exactly once. A callback
+ * overridden by a subclass runs only if the override is itself annotated.
+ * Static methods and methods declared by interfaces are not lifecycle
+ * callbacks.
  * </p>
  * <p>
  * Interceptors are resolved from the type that <em>declares</em> the method, not

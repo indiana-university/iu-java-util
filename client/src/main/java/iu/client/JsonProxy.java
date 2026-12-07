@@ -63,6 +63,15 @@ import jakarta.json.stream.JsonGenerator;
  * {@link #unwrap(Object) unwraps} to is the one it wraps, or, for a proxy of
  * Java values, one generated once when first needed.
  * </p>
+ *
+ * <p>
+ * {@link Object#toString() toString()} renders that JSON object as a
+ * pretty-printed document, every value included. This is expected behavior that
+ * downstream code relies on: an {@code IuOidcClaims} implementation, for
+ * example, satisfies its contract by wrapping the claims document, and the
+ * provider publishes the proxy's {@code toString()} as an unsigned UserInfo
+ * response.
+ * </p>
  */
 public final class JsonProxy implements InvocationHandler {
 	static {
@@ -296,6 +305,8 @@ public final class JsonProxy implements InvocationHandler {
 		if (methodName.equals("hashCode"))
 			return properties.toJsonObject().hashCode();
 
+		// renders the whole document, values included: downstream code publishes a
+		// proxy's toString() as the JSON it wraps (see class javadoc)
 		if (methodName.equals("toString")) {
 			final var writer = new StringWriter();
 			IuJson.PROVIDER.createWriterFactory(Map.of(JsonGenerator.PRETTY_PRINTING, true)).createWriter(writer)

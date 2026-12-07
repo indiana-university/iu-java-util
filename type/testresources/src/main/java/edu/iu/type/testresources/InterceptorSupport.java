@@ -32,11 +32,17 @@
 package edu.iu.type.testresources;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import edu.iu.type.DefaultInterceptor;
+import edu.iu.type.IuType;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
+import jakarta.annotation.Resource;
 import jakarta.interceptor.AroundConstruct;
 import jakarta.interceptor.AroundInvoke;
 import jakarta.interceptor.ExcludeClassInterceptors;
@@ -379,6 +385,11 @@ public class InterceptorSupport {
 		public void init() {
 			LOG.add("init");
 		}
+
+		@PreDestroy
+		public void close() {
+			LOG.add("close");
+		}
 	}
 
 	public static class OnMethod {
@@ -393,6 +404,10 @@ public class InterceptorSupport {
 	}
 
 	public static class OnSelf {
+		public static String staticValue() {
+			return "static";
+		}
+
 		@AroundInvoke
 		private Object self(InvocationContext ctx) throws Exception {
 			LOG.add("self");
@@ -556,6 +571,297 @@ public class InterceptorSupport {
 	public static class UsesTwo {
 		public String value() {
 			return "value";
+		}
+	}
+
+	public static class InitializedSuper {
+		@PostConstruct
+		private void superInit() {
+			LOG.add("interceptor super init");
+		}
+	}
+
+	public static class Initialized extends InitializedSuper {
+		@PostConstruct
+		void init() {
+			LOG.add("interceptor init");
+		}
+
+		@AroundInvoke
+		public Object around(InvocationContext ctx) throws Exception {
+			LOG.add("initialized " + ctx.getMethod().getName());
+			return ctx.proceed();
+		}
+
+		@PreDestroy
+		void destroy() {
+			LOG.add("interceptor destroyed");
+		}
+	}
+
+	@Interceptors(Initialized.class)
+	public static class UsesInitialized {
+		public String value() {
+			return "value";
+		}
+	}
+
+	// holds the first @PostConstruct until released, so a second first call on
+	// the same target overlaps creation of the interceptor instance
+	public static class Gated {
+		public static volatile CountDownLatch entered = new CountDownLatch(1);
+		public static volatile CountDownLatch release = new CountDownLatch(1);
+		public static final AtomicInteger initialized = new AtomicInteger();
+		public static final AtomicInteger destroyed = new AtomicInteger();
+		public static final List<Object> intercepted = Collections.synchronizedList(new ArrayList<>());
+		public static volatile boolean fail;
+
+		public static void reset() {
+			entered = new CountDownLatch(1);
+			release = new CountDownLatch(1);
+			initialized.set(0);
+			destroyed.set(0);
+			intercepted.clear();
+			fail = false;
+		}
+
+		@PostConstruct
+		void init() throws InterruptedException {
+			if (initialized.incrementAndGet() == 1) {
+				entered.countDown();
+				release.await(10, TimeUnit.SECONDS);
+				if (fail)
+					throw new IllegalStateException("gated failure");
+			}
+		}
+
+		@AroundInvoke
+		public Object around(InvocationContext ctx) throws Exception {
+			intercepted.add(this);
+			return ctx.proceed();
+		}
+
+		@PreDestroy
+		void destroy() {
+			destroyed.incrementAndGet();
+		}
+	}
+
+	@Interceptors(Gated.class)
+	public static class UsesGated {
+		public String value() {
+			return "value";
+		}
+	}
+
+	public static class FailsOnInit {
+		@PostConstruct
+		void init() {
+			throw new IllegalStateException("failed on init");
+		}
+
+		@AroundInvoke
+		public Object around(InvocationContext ctx) throws Exception {
+			return ctx.proceed();
+		}
+	}
+
+	// @PostConstruct calls a method on the target it intercepts, so its own
+	// creation is circular
+	public static class Reentrant {
+		public static volatile UsesReentrant target;
+		public static final AtomicInteger initialized = new AtomicInteger();
+
+		@PostConstruct
+		void init() throws Exception {
+			initialized.incrementAndGet();
+			IuType.of(UsesReentrant.class).method("value").exec(target);
+		}
+
+		@AroundInvoke
+		public Object around(InvocationContext ctx) throws Exception {
+			return ctx.proceed();
+		}
+	}
+
+	@Interceptors(Reentrant.class)
+	public static class UsesReentrant {
+		public String value() {
+			return "value";
+		}
+	}
+
+	// @PostConstruct calls a method on the same target intercepted by another
+	// interceptor class, which is not circular
+	public static class NestedOuter {
+		public static volatile UsesNested target;
+
+		@PostConstruct
+		void init() throws Exception {
+			LOG.add("outer init " + IuType.of(UsesNested.class).method("inner").exec(target));
+		}
+
+		@AroundInvoke
+		public Object around(InvocationContext ctx) throws Exception {
+			LOG.add("outer " + ctx.getMethod().getName());
+			return ctx.proceed();
+		}
+
+		@PreDestroy
+		void destroy() {
+			LOG.add("outer destroyed");
+		}
+	}
+
+	public static class NestedInner {
+		@PostConstruct
+		void init() {
+			LOG.add("inner init");
+		}
+
+		@AroundInvoke
+		public Object around(InvocationContext ctx) throws Exception {
+			LOG.add("inner " + ctx.getMethod().getName());
+			return ctx.proceed();
+		}
+
+		@PreDestroy
+		void destroy() {
+			LOG.add("inner destroyed");
+		}
+	}
+
+	public static class UsesNested {
+		@Interceptors(NestedOuter.class)
+		public String outer() {
+			return "outer";
+		}
+
+		@Interceptors(NestedInner.class)
+		public String inner() {
+			return "inner";
+		}
+	}
+
+	// while one thread initializes CrossA for a UsesCrossA, and another CrossB for
+	// a UsesCrossB, each calls the other's target, so each waits for the other
+	public static class Cross {
+		public static volatile boolean cross;
+		public static volatile CountDownLatch aEntered = new CountDownLatch(1);
+		public static volatile CountDownLatch bEntered = new CountDownLatch(1);
+		public static volatile UsesCrossA a;
+		public static volatile UsesCrossB b;
+
+		public static void reset() {
+			cross = true;
+			aEntered = new CountDownLatch(1);
+			bEntered = new CountDownLatch(1);
+			a = new UsesCrossA();
+			b = new UsesCrossB();
+		}
+
+		@AroundInvoke
+		public Object around(InvocationContext ctx) throws Exception {
+			return ctx.proceed();
+		}
+	}
+
+	public static class CrossA extends Cross {
+		@PostConstruct
+		void init() throws Exception {
+			if (cross) {
+				aEntered.countDown();
+				if (!bEntered.await(10, TimeUnit.SECONDS))
+					throw new IllegalStateException("timed out");
+				IuType.of(UsesCrossB.class).method("value").exec(b);
+			}
+		}
+	}
+
+	public static class CrossB extends Cross {
+		@PostConstruct
+		void init() throws Exception {
+			if (cross) {
+				bEntered.countDown();
+				if (!aEntered.await(10, TimeUnit.SECONDS))
+					throw new IllegalStateException("timed out");
+				IuType.of(UsesCrossA.class).method("value").exec(a);
+			}
+		}
+	}
+
+	@Interceptors(CrossA.class)
+	public static class UsesCrossA {
+		public String value() {
+			return "a";
+		}
+	}
+
+	@Interceptors(CrossB.class)
+	public static class UsesCrossB {
+		public String value() {
+			return "b";
+		}
+	}
+
+	@Interceptors(FailsOnInit.class)
+	public static class UsesFailsOnInit {
+		public String value() {
+			return "value";
+		}
+	}
+
+	// lifecycle callback interceptor methods are not supported
+	public static class InterceptsPostConstruct {
+		@AroundInvoke
+		public Object around(InvocationContext ctx) throws Exception {
+			return ctx.proceed();
+		}
+
+		@PostConstruct
+		void postConstruct(InvocationContext ctx) throws Exception {
+			ctx.proceed();
+		}
+	}
+
+	@Interceptors(InterceptsPostConstruct.class)
+	public static class UsesInterceptsPostConstruct {
+		public String value() {
+			return "value";
+		}
+	}
+
+	public static class InterceptsPreDestroySuper {
+		@PreDestroy
+		void preDestroy(InvocationContext ctx) throws Exception {
+			ctx.proceed();
+		}
+	}
+
+	public static class InterceptsPreDestroy extends InterceptsPreDestroySuper {
+	}
+
+	public static class UsesInterceptsPreDestroy {
+		@Interceptors(InterceptsPreDestroy.class)
+		public UsesInterceptsPreDestroy() {
+		}
+	}
+
+	@Interceptors(Recording.class)
+	public static class InterceptedResource {
+		private Object resource;
+
+		public Object getResource() {
+			return resource;
+		}
+
+		@Resource
+		public void setResource(Object resource) {
+			this.resource = resource;
+		}
+
+		private String hidden() {
+			return "hidden";
 		}
 	}
 

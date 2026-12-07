@@ -38,6 +38,7 @@ import java.math.BigDecimal;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiPredicate;
+import java.util.function.Function;
 
 import edu.iu.IuException;
 import jakarta.validation.Constraint;
@@ -229,6 +230,58 @@ final class Constraints {
 	}
 
 	/**
+	 * Builds a null-tolerant rule that orders a numeric value against a bound.
+	 *
+	 * <p>
+	 * A value {@link Values#compare(Object, BigDecimal) with no ordering} &mdash;
+	 * NaN, or text that is not a decimal numeral &mdash; is invalid whatever the
+	 * bound, rather than escaping as an exception.
+	 * </p>
+	 *
+	 * @param bound  derives the bound from the constraint annotation
+	 * @param accept tests the constraint annotation and the result of comparing
+	 *               the value to the bound
+	 * @return rule
+	 */
+	private static ConstraintRule compared(Function<Annotation, BigDecimal> bound,
+			BiPredicate<Annotation, Integer> accept) {
+		return optional((c, v) -> {
+			final var comparison = Values.compare(v, bound.apply(c));
+			return comparison != null && accept.test(c, comparison);
+		});
+	}
+
+	/**
+	 * Counts the significant fraction digits of a non-zero number, ignoring
+	 * trailing zeros.
+	 *
+	 * <p>
+	 * Equivalent to {@code max(stripTrailingZeros().scale(), 0)}, without
+	 * {@link BigDecimal#stripTrailingZeros()}: that throws
+	 * {@link ArithmeticException} when stripping would carry the scale below
+	 * {@link Integer#MIN_VALUE} ({@code 100E2147483647}), and divides once per
+	 * trailing zero on some runtimes. Only zeros within the scale matter, and the
+	 * digits of the unscaled value are rendered in a single conversion.
+	 * </p>
+	 *
+	 * @param number non-zero number
+	 * @return number of fraction digits up to the last non-zero digit
+	 */
+	static int fractionDigits(BigDecimal number) {
+		var fraction = number.scale();
+		if (fraction <= 0)
+			return 0;
+
+		final var unscaled = number.unscaledValue().toString();
+		var i = unscaled.length() - 1;
+		while (fraction > 0 && unscaled.charAt(i) == '0') {
+			fraction--;
+			i--;
+		}
+		return fraction;
+	}
+
+	/**
 	 * Compiles and caches a regular expression.
 	 *
 	 * @param regexp regular expression
@@ -281,32 +334,37 @@ final class Constraints {
 							|| pattern(email.regexp(), email.flags()).matcher(text).matches();
 				})), //
 
-				Map.entry(Min.class,
-						optional((c, v) -> Values.number(v).compareTo(BigDecimal.valueOf(((Min) c).value())) >= 0)), //
-				Map.entry(Max.class,
-						optional((c, v) -> Values.number(v).compareTo(BigDecimal.valueOf(((Max) c).value())) <= 0)), //
-				Map.entry(DecimalMin.class, optional((c, v) -> {
-					final var min = (DecimalMin) c;
-					final var comparison = Values.number(v).compareTo(new BigDecimal(min.value()));
-					return min.inclusive() ? comparison >= 0 : comparison > 0;
-				})), //
-				Map.entry(DecimalMax.class, optional((c, v) -> {
-					final var max = (DecimalMax) c;
-					final var comparison = Values.number(v).compareTo(new BigDecimal(max.value()));
-					return max.inclusive() ? comparison <= 0 : comparison < 0;
-				})), //
+				Map.entry(Min.class, compared(c -> BigDecimal.valueOf(((Min) c).value()), (c, r) -> r >= 0)), //
+				Map.entry(Max.class, compared(c -> BigDecimal.valueOf(((Max) c).value()), (c, r) -> r <= 0)), //
+				Map.entry(DecimalMin.class, compared(c -> new BigDecimal(((DecimalMin) c).value()),
+						(c, r) -> ((DecimalMin) c).inclusive() ? r >= 0 : r > 0)), //
+				Map.entry(DecimalMax.class, compared(c -> new BigDecimal(((DecimalMax) c).value()),
+						(c, r) -> ((DecimalMax) c).inclusive() ? r <= 0 : r < 0)), //
 				Map.entry(Digits.class, optional((c, v) -> {
 					final var digits = (Digits) c;
-					final var number = Values.number(v).stripTrailingZeros();
-					final var fraction = Math.max(number.scale(), 0);
-					final var integer = number.precision() - number.scale();
+					final var number = Values.number(v);
+					if (number == null)
+						return false;
+
+					final long integer;
+					final int fraction;
+					if (number.signum() == 0) {
+						// one integer digit, as stripTrailingZeros() reports for any zero
+						integer = 1;
+						fraction = 0;
+					} else {
+						// precision - scale is invariant under stripping trailing zeros;
+						// long arithmetic: it overflows int for 1E2147483647
+						integer = (long) number.precision() - number.scale();
+						fraction = fractionDigits(number);
+					}
 					return integer <= digits.integer() && fraction <= digits.fraction();
 				})), //
 
-				Map.entry(Positive.class, optional((c, v) -> Values.number(v).signum() > 0)), //
-				Map.entry(PositiveOrZero.class, optional((c, v) -> Values.number(v).signum() >= 0)), //
-				Map.entry(Negative.class, optional((c, v) -> Values.number(v).signum() < 0)), //
-				Map.entry(NegativeOrZero.class, optional((c, v) -> Values.number(v).signum() <= 0)), //
+				Map.entry(Positive.class, compared(c -> BigDecimal.ZERO, (c, r) -> r > 0)), //
+				Map.entry(PositiveOrZero.class, compared(c -> BigDecimal.ZERO, (c, r) -> r >= 0)), //
+				Map.entry(Negative.class, compared(c -> BigDecimal.ZERO, (c, r) -> r < 0)), //
+				Map.entry(NegativeOrZero.class, compared(c -> BigDecimal.ZERO, (c, r) -> r <= 0)), //
 
 				Map.entry(Past.class, optional((c, v) -> Values.compareToNow(v) < 0)), //
 				Map.entry(PastOrPresent.class, optional((c, v) -> Values.compareToNow(v) <= 0)), //

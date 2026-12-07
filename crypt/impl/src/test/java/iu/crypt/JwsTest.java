@@ -584,6 +584,46 @@ public class JwsTest {
 				assertThrows(IllegalArgumentException.class, () -> new Jws(p, new Jose(fewer), null)).getMessage());
 	}
 
+	private static String hs256(WebKey key, String protectedHeader) {
+		final var encodedHeader = IuText.base64Url(IuText.utf8(protectedHeader));
+		final var signingInput = encodedHeader + '.' + IuText.base64Url(IuText.utf8("foo"));
+		final var signature = IuException.unchecked(() -> {
+			final var mac = javax.crypto.Mac.getInstance("HmacSHA256");
+			mac.init(new javax.crypto.spec.SecretKeySpec(key.getKey(), "HmacSHA256"));
+			return mac.doFinal(IuText.utf8(signingInput));
+		});
+		return signingInput + '.' + IuText.base64Url(signature);
+	}
+
+	@Test
+	public void testUnknownProtectedParamIgnored() {
+		final var key = WebKey.ephemeral(Algorithm.HS256);
+
+		// RFC 7515 Section 4: not understood and not critical, ignored
+		final var compact = hs256(key, "{\"alg\":\"HS256\",\"nonce\":\"abc\"}");
+		for (final var serialized : IuIterable.iter(compact, WebSignedPayload.parse(compact).toString())) {
+			final var jws = WebSignedPayload.parse(serialized);
+			assertDoesNotThrow(() -> jws.verify(key));
+			final var header = jws.getSignatures().iterator().next().getHeader();
+			assertEquals(Algorithm.HS256, header.getAlgorithm());
+			assertNull(header.getExtendedParameter("nonce"));
+		}
+
+		// RFC 7515 Section 4.1.11: listed as critical, rejected
+		final var crit = hs256(key, "{\"alg\":\"HS256\",\"crit\":[\"nonce\"],\"nonce\":\"abc\"}");
+		assertEquals("Missing critical extended parameter nonce",
+				assertThrows(NullPointerException.class, () -> WebSignedPayload.parse(crit)).getMessage());
+	}
+
+	@Test
+	public void testHmacVerifyFails() {
+		final var key = WebKey.ephemeral(Algorithm.HS256);
+		final var jws = WebSignedPayload.parse(hs256(key, "{\"alg\":\"HS256\"}"));
+		assertDoesNotThrow(() -> jws.verify(key));
+		assertEquals("HmacSHA256 verification failed", assertThrows(IllegalArgumentException.class,
+				() -> jws.verify(WebKey.ephemeral(Algorithm.HS256))).getMessage());
+	}
+
 	@SuppressWarnings("unchecked")
 	@Test
 	public void testParamValidates() {

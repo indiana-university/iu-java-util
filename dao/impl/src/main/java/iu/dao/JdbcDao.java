@@ -88,9 +88,10 @@ import jakarta.transaction.TransactionSynchronizationRegistry;
  * Connections are obtained only when an operation executes and are returned as
  * soon as its result is consumed, so no connection or result-set state is
  * shared between DAO calls. Read results are cached only while a transaction is
- * active, in that transaction's own {@link TransactionSynchronizationRegistry}
- * resources; this avoids stale process-wide data and makes {@link #clear()}
- * deterministic.
+ * active or marked rollback-only, in that transaction's own
+ * {@link TransactionSynchronizationRegistry} resources; this avoids stale
+ * process-wide data and makes {@link #clear()} deterministic. A process-wide
+ * cache, when configured, is a separate layer in front of this one.
  * </p>
  *
  * <p>
@@ -734,22 +735,31 @@ public final class JdbcDao implements IuDao {
 	 * first use.
 	 *
 	 * <p>
-	 * Returns {@code null} outside an active transaction, which disables caching
-	 * entirely: a cache with no defined end of life would serve stale rows
-	 * indefinitely. Because the cache is registered as a transaction resource, the
-	 * transaction manager discards it on commit or rollback, and it is never
-	 * visible to another transaction or thread — so the plain {@link HashMap} needs
-	 * no synchronization.
+	 * Returns {@code null} outside a transaction, which disables caching entirely:
+	 * a cache with no defined end of life would serve stale rows indefinitely.
+	 * Because the cache is registered as a transaction resource, the transaction
+	 * manager discards it on commit or rollback, and it is never visible to another
+	 * transaction or thread — so the plain {@link HashMap} needs no
+	 * synchronization.
 	 * </p>
 	 *
-	 * @return read cache for the active transaction, or {@code null} when no
-	 *         transaction is active
+	 * <p>
+	 * A transaction marked rollback-only keeps its cache: it is still the same
+	 * transaction, reading its own uncommitted writes, and nothing in its cache
+	 * leaves it. A transaction that is completing, or in any other status, reads
+	 * through, since its resources may no longer be available.
+	 * </p>
+	 *
+	 * @return read cache for the transaction, or {@code null} when no transaction
+	 *         is active or marked rollback-only
 	 * @throws IllegalStateException if the transaction status cannot be determined
 	 */
 	@SuppressWarnings("unchecked")
 	private Map<EntityKey, List<?>> cache() {
 		try {
-			if (transactionManager.getStatus() != Status.STATUS_ACTIVE)
+			final var status = transactionManager.getStatus();
+			if (status != Status.STATUS_ACTIVE //
+					&& status != Status.STATUS_MARKED_ROLLBACK)
 				return null;
 		} catch (SystemException e) {
 			throw new IllegalStateException("Unable to determine transaction status", e);
@@ -1171,6 +1181,9 @@ public final class JdbcDao implements IuDao {
 	 * the result set open nor changes as the cursor advances. It is a read-only
 	 * view: getters answer from the snapshot, {@code default} methods run as
 	 * written against those getters, and no other abstract method can be honored.
+	 * A getter answers a mutable value, a date or an array, with a
+	 * {@link DaoCopy#copyValue(Object) copy}, so nothing a caller receives can
+	 * change the snapshot.
 	 * </p>
 	 *
 	 * @param entityClass proxied entity interface
@@ -1199,9 +1212,12 @@ public final class JdbcDao implements IuDao {
 						method.getName() + " is not a property of " + entityClass.getName());
 
 			// A column the query did not select is indistinguishable from a null one, and
-			// both must answer with something the return type accepts.
+			// both must answer with something the return type accepts. A date or an
+			// array is answered with a copy, so the view stays immutable and can be
+			// shared, e.g. by a process-wide cache, without one reader modifying what
+			// the next reads.
 			final var value = values.get(property);
-			return value == null ? unset(method.getReturnType()) : value;
+			return value == null ? unset(method.getReturnType()) : DaoCopy.copyValue(value);
 		}
 
 		/**

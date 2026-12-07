@@ -197,6 +197,58 @@ public class DaoCopyTest {
 		assertEquals(Collections.singletonList(null), DaoCopy.copyOf(Mutable.class, Collections.singletonList(null)));
 	}
 
+	/** Holds the mutable values a mapped column materializes as. */
+	public static class MutableColumns {
+		java.util.Date date;
+		java.sql.Timestamp timestamp;
+		byte[] bytes;
+		Object[] nested;
+		String text;
+
+		public MutableColumns() {
+		}
+	}
+
+	@Test
+	public void testDatesAndArraysAreNotSharedWithTheCopy() {
+		final var original = new MutableColumns();
+		original.date = new java.util.Date(1000L);
+		original.timestamp = new java.sql.Timestamp(2000L);
+		original.timestamp.setNanos(123456789);
+		original.bytes = new byte[] { 1, 2 };
+		original.nested = new Object[] { new char[] { 'a' }, new java.sql.Date(3000L), "x" };
+		original.text = "text";
+
+		final var copy = (MutableColumns) DaoCopy.copyOf(original);
+
+		assertNotSame(original.date, copy.date);
+		assertEquals(original.date, copy.date);
+		assertNotSame(original.timestamp, copy.timestamp);
+		assertEquals(original.timestamp, copy.timestamp);
+		assertEquals(java.sql.Timestamp.class, copy.timestamp.getClass());
+		assertNotSame(original.bytes, copy.bytes);
+		assertTrue(java.util.Arrays.equals(original.bytes, copy.bytes));
+		assertNotSame(original.nested, copy.nested);
+		assertNotSame(original.nested[0], copy.nested[0]);
+		assertNotSame(original.nested[1], copy.nested[1]);
+		assertEquals(java.sql.Date.class, copy.nested[1].getClass());
+		assertSame(original.nested[2], copy.nested[2]);
+		assertSame(original.text, copy.text);
+
+		// a reader modifying its copy in place leaves the original alone
+		copy.date.setTime(0L);
+		copy.bytes[0] = 9;
+		assertEquals(1000L, original.date.getTime());
+		assertEquals(1, original.bytes[0]);
+	}
+
+	@Test
+	public void testCopyValuePassesThroughWhatItNeedNotCopy() {
+		assertNull(DaoCopy.copyValue(null));
+		final var text = "text";
+		assertSame(text, DaoCopy.copyValue(text));
+	}
+
 	@Test
 	public void testATypeWithNoWayToCopyItIsRejected() {
 		final var e = assertThrows(IllegalArgumentException.class, () -> DaoCopy.copyOf(new Uncopyable("one")));

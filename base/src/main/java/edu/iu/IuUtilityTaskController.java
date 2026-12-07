@@ -37,12 +37,15 @@ import java.util.Optional;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Controller for executing <strong>utility tasks</strong>.
@@ -79,8 +82,17 @@ import java.util.concurrent.TimeoutException;
  */
 public class IuUtilityTaskController<T> implements UnsafeSupplier<T> {
 
-	private static final Timer TIMER;
-	private static final ExecutorService EXEC;
+	private static final Logger LOG = Logger.getLogger(IuUtilityTaskController.class.getName());
+
+	/**
+	 * Schedules interrupts for tasks that run past their expiration time.
+	 */
+	static final Timer TIMER;
+
+	/**
+	 * Runs <strong>utility tasks</strong>.
+	 */
+	static final ExecutorService EXEC;
 
 	static {
 		final var threadGroup = new ThreadGroup("iu-java-util");
@@ -100,6 +112,7 @@ public class IuUtilityTaskController<T> implements UnsafeSupplier<T> {
 	}
 
 	private final Instant expires;
+	private final Throwable callerStackTrace;
 	private final TimerTask interrupt;
 	private volatile Thread thread;
 	private volatile Optional<T> result;
@@ -139,29 +152,57 @@ public class IuUtilityTaskController<T> implements UnsafeSupplier<T> {
 
 	/**
 	 * Creates a <strong>utility task</strong> controller.
-	 * 
+	 *
+	 * <p>
+	 * If the task cannot be submitted because the utility executor is saturated,
+	 * {@link #get()} throws the {@link RejectedExecutionException} without
+	 * waiting. A task still queued when it expires never runs; {@link #get()}
+	 * throws {@link TimeoutException}.
+	 * </p>
+	 *
 	 * @param task    {@link UnsafeSupplier} <strong>utility task</strong>
 	 * @param expires {@link Instant} the task will expire
 	 */
 	public IuUtilityTaskController(UnsafeSupplier<T> task, Instant expires) {
+		this(task, expires, EXEC, TIMER);
+	}
+
+	/**
+	 * Creates a <strong>utility task</strong> controller with an explicit executor
+	 * and timer.
+	 *
+	 * <p>
+	 * Test seam: the public constructor always delegates with {@link #EXEC} and
+	 * {@link #TIMER}. Tests substitute either to control when the task starts and
+	 * when the expiration interrupt fires.
+	 * </p>
+	 *
+	 * @param task     {@link UnsafeSupplier} <strong>utility task</strong>
+	 * @param expires  {@link Instant} the task will expire
+	 * @param executor {@link Executor} to run the task on
+	 * @param timer    {@link Timer} to schedule the expiration interrupt on
+	 */
+	IuUtilityTaskController(UnsafeSupplier<T> task, Instant expires, Executor executor, Timer timer) {
 		this.expires = expires;
 
 		final var context = Thread.currentThread().getContextClassLoader();
-		interrupt = new TimerTask() {
-			@Override
-			public void run() {
-				synchronized (IuUtilityTaskController.this) {
-					thread.interrupt();
-				}
-			}
-		};
+		interrupt = guard(this::expire);
+		callerStackTrace = new Throwable("caller stack trace");
 
-		final var callerStackTrace = new Throwable("caller stack trace");
-		TIMER.schedule(interrupt, Date.from(expires.plusMillis(250L)));
-		EXEC.submit(new Runnable() {
-			@Override
-			public void run() {
-				thread = Thread.currentThread();
+		timer.schedule(interrupt, Date.from(expires.plusMillis(250L)));
+		try {
+			executor.execute(() -> {
+				final Thread thread;
+				synchronized (IuUtilityTaskController.this) {
+					if (error == null //
+							&& !Instant.now().isBefore(expires))
+						error = expiredBeforeStart();
+					if (error != null) {
+						IuUtilityTaskController.this.notifyAll();
+						return;
+					}
+					thread = this.thread = Thread.currentThread();
+				}
 
 				final var restoreContext = thread.getContextClassLoader();
 				try {
@@ -175,12 +216,66 @@ public class IuUtilityTaskController<T> implements UnsafeSupplier<T> {
 					interrupt.cancel();
 
 					synchronized (IuUtilityTaskController.this) {
-						thread = null;
+						this.thread = null;
 						IuUtilityTaskController.this.notifyAll();
 					}
 				}
+			});
+		} catch (RejectedExecutionException e) {
+			interrupt.cancel();
+			e.addSuppressed(callerStackTrace);
+			synchronized (this) {
+				error = e;
+				notifyAll();
 			}
-		});
+		}
+	}
+
+	/**
+	 * Wraps a timer task body so no exception can escape to, and terminate, the
+	 * shared timer thread.
+	 *
+	 * @param body timer task body
+	 * @return {@link TimerTask} that runs the body and logs anything it throws
+	 */
+	static TimerTask guard(Runnable body) {
+		return new TimerTask() {
+			@Override
+			public void run() {
+				try {
+					body.run();
+				} catch (Throwable e) {
+					LOG.log(Level.WARNING, e, () -> "Unexpected error in utility task timer");
+				}
+			}
+		};
+	}
+
+	/**
+	 * Handles expiration: interrupts the task if it is running, or marks it
+	 * expired so it never runs if it has not started.
+	 */
+	private synchronized void expire() {
+		if (result != null || error != null)
+			return;
+
+		final var thread = this.thread;
+		if (thread == null) {
+			error = expiredBeforeStart();
+			notifyAll();
+		} else
+			thread.interrupt();
+	}
+
+	/**
+	 * Creates the error reported for a task that expired before it started.
+	 *
+	 * @return {@link TimeoutException}
+	 */
+	private TimeoutException expiredBeforeStart() {
+		final var e = new TimeoutException("Utility task expired at " + expires + " before it started");
+		e.addSuppressed(callerStackTrace);
+		return e;
 	}
 
 	@Override

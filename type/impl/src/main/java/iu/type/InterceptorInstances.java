@@ -50,6 +50,11 @@ import edu.iu.type.IuType;
  * tracking never extends the life of a target; {@link #release(Object)} ends
  * the life of the interceptors explicitly when the target is destroyed.
  * </p>
+ * <p>
+ * A target has at most one instance of each interceptor class, constructed and
+ * initialized once, even when its first intercepted calls are concurrent; see
+ * {@link InterceptorChain}.
+ * </p>
  */
 final class InterceptorInstances {
 
@@ -123,11 +128,23 @@ final class InterceptorInstances {
 	/**
 	 * Creates an interceptor instance.
 	 *
+	 * <p>
+	 * Mirrors {@link #release(Object)}: the interceptor class's own
+	 * {@code @PostConstruct} methods run once the instance is constructed and its
+	 * resources are injected, as its {@code @PreDestroy} methods run when it is
+	 * released.
+	 * </p>
+	 *
 	 * @param interceptorClass interceptor class
-	 * @return observed instance, with resources injected
+	 * @return observed and initialized instance, with resources injected
 	 */
 	static Object create(Class<?> interceptorClass) {
-		return IuException.unchecked(() -> IuType.of(interceptorClass).constructor().exec());
+		final var type = TypeFactory.resolveRawClass(interceptorClass);
+		return IuException.unchecked(() -> {
+			final var instance = type.constructor().exec();
+			type.postConstruct(instance);
+			return instance;
+		});
 	}
 
 	/**

@@ -36,6 +36,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Type;
 import java.nio.ByteBuffer;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -138,11 +139,11 @@ public class Jwe implements WebEncryption {
 			macInput.put(cipherText);
 			EncodingUtils.bigEndian((long) aad.length * 8L, macInput);
 
-			if (!Arrays.equals(authenticationTag, 0, authenticationTag.length, IuException.unchecked(() -> {
+			if (!MessageDigest.isEqual(authenticationTag, IuException.unchecked(() -> {
 				final var mac = Mac.getInstance(encryption.mac);
 				mac.init(new SecretKeySpec(macKey, encryption.mac));
-				return mac.doFinal(macInput.array());
-			}), 0, cek.length / 2))
+				return Arrays.copyOf(mac.doFinal(macInput.array()), cek.length / 2);
+			})))
 				throw new IllegalStateException("Invalid authentication tag",
 						new AEADBadTagException("AES/CBC/HMAC verification failure"));
 
@@ -589,10 +590,9 @@ public class Jwe implements WebEncryption {
 		generator.writeStartObject();
 
 		write.accept("protected", encodedProtectedHeader);
+		write.accept("unprotected", unprotected);
 
 		if (recipients.length > 1) {
-			write.accept("unprotected", unprotected);
-
 			generator.writeKey("recipients");
 			generator.writeStartArray();
 			for (final var additionalRecipient : this.recipients) {
@@ -605,7 +605,7 @@ public class Jwe implements WebEncryption {
 			generator.writeEnd();
 
 		} else {
-			write.accept("header", unprotected);
+			write.accept("header", recipients[0].getHeader().values(this::isPerRecipient));
 			write.accept("encrypted_key", recipients[0].getEncryptedKey());
 		}
 

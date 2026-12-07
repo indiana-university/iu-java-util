@@ -3,6 +3,31 @@
  * All rights reserved.
  *
  * BSD 3-Clause License
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ * 
+ * - Redistributions of source code must retain the above copyright notice, this
+ *   list of conditions and the following disclaimer.
+ * 
+ * - Redistributions in binary form must reproduce the above copyright notice,
+ *   this list of conditions and the following disclaimer in the documentation
+ *   and/or other materials provided with the distribution.
+ * 
+ * - Neither the name of the copyright holder nor the names of its
+ *   contributors may be used to endorse or promote products derived from
+ *   this software without specific prior written permission.
+ * 
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 package edu.iu;
 
@@ -24,12 +49,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.logging.Handler;
@@ -1858,6 +1885,396 @@ public class IuRefreshableCacheTest {
 			configuration.set(null);
 			assertEquals("key/2", cache.apply("key"));
 			assertEquals("key/3", cache.apply("key"));
+		}
+	}
+
+	/**
+	 * Starts a caller on its own thread, capturing what it returns or throws.
+	 *
+	 * <p>
+	 * An assertion made inside a thread fails only that thread, not the test, so
+	 * the outcome is captured and asserted on the test thread instead.
+	 * </p>
+	 */
+	private static Thread caller(IuRefreshableCache<String, String> cache, String key,
+			AtomicReference<Object> outcome) {
+		final var thread = new Thread(() -> {
+			try {
+				outcome.set(cache.apply(key));
+			} catch (Throwable e) {
+				outcome.set(e);
+			}
+		});
+		thread.start();
+		return thread;
+	}
+
+	private static Object cacheMap(IuRefreshableCache<?, ?> cache) throws Exception {
+		final var f = IuRefreshableCache.class.getDeclaredField("cache");
+		f.setAccessible(true);
+		return f.get(cache);
+	}
+
+	@Test
+	public void testClearAllDiscardsABackgroundRefreshThatReadBeforeIt() throws Throwable {
+		final var value = new AtomicReference<>("v0");
+		final var slow = new AtomicBoolean();
+		final var started = new CountDownLatch(1);
+		final var release = new CountDownLatch(1);
+		final var finished = new CountDownLatch(1);
+		try (final var cache = new IuRefreshableCache<String, String>(
+				() -> config(Duration.ofMillis(50L), Duration.ofSeconds(30L), Duration.ofSeconds(10L), 4), key -> {
+					final var read = value.get();
+					if (slow.compareAndSet(true, false)) {
+						started.countDown();
+						release.await(5L, TimeUnit.SECONDS);
+						finished.countDown();
+					}
+					return read;
+				}, key -> IuRefreshableCacheHint.useDefaults())) {
+			assertEquals("v0", cache.apply("read"));
+			Thread.sleep(75L);
+
+			// stale, so this caller is served v0 and leaves a refresh in flight that
+			// has already read v0
+			slow.set(true);
+			assertEquals("v0", cache.apply("read"));
+			assertTrue(started.await(5L, TimeUnit.SECONDS));
+
+			value.set("v1");
+			cache.invalidate(IuRefreshableCacheHint.clearAll());
+
+			release.countDown();
+			assertTrue(finished.await(5L, TimeUnit.SECONDS));
+			Thread.sleep(50L);
+
+			// the refresh read before the clear, so it must not repopulate the cache
+			assertEquals("v1", cache.apply("read"));
+		}
+	}
+
+	@Test
+	public void testClearAllDiscardsAFirstLoadThatReadBeforeIt() throws Throwable {
+		final var value = new AtomicReference<>("v0");
+		final var started = new CountDownLatch(1);
+		final var release = new CountDownLatch(1);
+		final var calls = new AtomicInteger();
+		try (final var cache = new IuRefreshableCache<String, String>(
+				() -> config(Duration.ofMinutes(5L), Duration.ofMinutes(30L), Duration.ofSeconds(10L), 4), key -> {
+					final var read = value.get();
+					if (calls.incrementAndGet() == 1) {
+						started.countDown();
+						release.await(5L, TimeUnit.SECONDS);
+					}
+					return read;
+				}, key -> IuRefreshableCacheHint.useDefaults())) {
+			final var outcome = new AtomicReference<Object>();
+			final var waiter = caller(cache, "read", outcome);
+			assertTrue(started.await(5L, TimeUnit.SECONDS));
+
+			value.set("v1");
+			cache.invalidate(IuRefreshableCacheHint.clearAll());
+
+			release.countDown();
+			waiter.join(5000L);
+
+			// the waiter asked before the clear, so it may be served what was read then,
+			// but the cache is not populated with it
+			assertEquals("v0", outcome.get());
+			assertEquals("v1", cache.apply("read"));
+			assertEquals(2, calls.get());
+		}
+	}
+
+	@Test
+	public void testPublishIsDeclinedByAClearAllNewerThanItsMark() throws Throwable {
+		final var calls = new AtomicInteger();
+		try (final var cache = cache(config(Duration.ofMinutes(5L), Duration.ofMinutes(30L)),
+				key -> key + "/" + calls.incrementAndGet())) {
+			final var mark = cache.mark();
+			cache.invalidate(IuRefreshableCacheHint.clearAll());
+
+			// read before the clear, which drained the queue it would otherwise be
+			// found stale by
+			assertFalse(cache.publish("target", "read before the clear", mark));
+			assertEquals("target/1", cache.apply("target"));
+
+			// a mark taken after the clear is unaffected by it
+			assertTrue(cache.publish("target", "read after the clear", cache.mark()));
+			assertEquals("read after the clear", cache.apply("target"));
+		}
+	}
+
+	@Test
+	public void testClearAllDiscardsAnEntryReadThroughAReferenceHeldAcrossIt() throws Throwable {
+		final var calls = new AtomicInteger();
+		final var scanning = new CountDownLatch(1);
+		final var resume = new CountDownLatch(1);
+		final var blockOnce = new AtomicBoolean(true);
+		try (final var cache = new IuRefreshableCache<String, String>(
+				() -> config(Duration.ofMinutes(5L), Duration.ofMinutes(30L), Duration.ofSeconds(10L), 4),
+				key -> key + "/" + calls.incrementAndGet(), key -> IuRefreshableCacheHint.useDefaults())) {
+			assertEquals("k/1", cache.apply("k"));
+
+			// consulted under the entry's monitor by the next reader, holding it there
+			// so a second reader takes the entry from the map and parks on its monitor
+			cache.invalidate(new IuRefreshableCacheHint<String, String>() {
+				@Override
+				public boolean shouldClear(String candidate) {
+					if (blockOnce.compareAndSet(true, false)) {
+						scanning.countDown();
+						IuException.unchecked(() -> resume.await(5L, TimeUnit.SECONDS));
+					}
+					return false;
+				}
+			});
+
+			final var first = new AtomicReference<Object>();
+			final var firstCaller = caller(cache, "k", first);
+			assertTrue(scanning.await(5L, TimeUnit.SECONDS));
+
+			final var second = new AtomicReference<Object>();
+			final var secondCaller = caller(cache, "k", second);
+			final var expires = System.nanoTime() + Duration.ofSeconds(5L).toNanos();
+			while (secondCaller.getState() != Thread.State.BLOCKED && System.nanoTime() < expires)
+				Thread.onSpinWait();
+			assertEquals(Thread.State.BLOCKED, secondCaller.getState());
+
+			// the clear empties the map, but the second reader already holds the entry
+			cache.invalidate(IuRefreshableCacheHint.clearAll());
+			resume.countDown();
+			firstCaller.join(5000L);
+			secondCaller.join(5000L);
+
+			// the first reader was past the clear's position check when it ran
+			assertEquals("k/1", first.get());
+			// the second read the entry after the clear, so must not be served from it
+			assertEquals("k/2", second.get());
+			assertEquals("k/2", cache.apply("k"));
+		}
+	}
+
+	@Test
+	public void testRefreshCompletingAfterCloseDoesNotRepopulate() throws Throwable {
+		final var started = new CountDownLatch(1);
+		final var release = new CountDownLatch(1);
+		final var cache = new IuRefreshableCache<String, String>(
+				() -> config(Duration.ofMinutes(5L), Duration.ofMinutes(30L), Duration.ofSeconds(10L), 2), key -> {
+					started.countDown();
+					// completes normally even though close() interrupts it
+					while (true)
+						try {
+							release.await();
+							return "late";
+						} catch (InterruptedException e) {
+							continue;
+						}
+				}, key -> IuRefreshableCacheHint.useDefaults());
+
+		final var outcome = new AtomicReference<Object>();
+		final var waiter = caller(cache, "k", outcome);
+		assertTrue(started.await(5L, TimeUnit.SECONDS));
+
+		cache.close();
+		release.countDown();
+		waiter.join(5000L);
+
+		assertEquals("late", outcome.get());
+		assertTrue(((Map<?, ?>) cacheMap(cache)).isEmpty(), "closed cache was repopulated");
+	}
+
+	@Test
+	public void testCloseDuringInvocationPreventsANewPool() {
+		final var ref = new AtomicReference<IuRefreshableCache<String, String>>();
+		final var config = config(Duration.ofMinutes(5L), Duration.ofMinutes(30L));
+		final var cache = new IuRefreshableCache<String, String>(() -> {
+			// closed after apply() has checked, but before the pool is resolved
+			ref.get().close();
+			return config;
+		}, key -> key, key -> IuRefreshableCacheHint.useDefaults());
+		ref.set(cache);
+
+		final var e = assertThrows(IllegalStateException.class, () -> cache.apply("k"));
+		assertEquals("Refreshable cache is closed", e.getMessage());
+	}
+
+	@Test
+	public void testFirstLoadWaiterIsServedAValuePublishedOverIt() throws Throwable {
+		final var started = new CountDownLatch(1);
+		final var release = new CountDownLatch(1);
+		try (final var cache = new IuRefreshableCache<String, String>(
+				() -> config(Duration.ofMinutes(5L), Duration.ofMinutes(30L), Duration.ofSeconds(10L), 4), key -> {
+					started.countDown();
+					release.await(5L, TimeUnit.SECONDS);
+					return "direct";
+				}, key -> IuRefreshableCacheHint.useDefaults())) {
+
+			final var outcome = new AtomicReference<Object>();
+			final var waiter = caller(cache, "k", outcome);
+			assertTrue(started.await(5L, TimeUnit.SECONDS));
+			awaitParked(List.of(waiter));
+
+			assertTrue(cache.publish("k", "published", cache.mark()));
+			waiter.join(5000L);
+			release.countDown();
+
+			// superseded, not failed: the waiter is served what superseded its call
+			assertEquals("published", outcome.get());
+		}
+	}
+
+	@Test
+	public void testFirstLoadWaiterIsServedAnEmbeddedValuePublishedOverIt() throws Throwable {
+		final var started = new CountDownLatch(1);
+		final var release = new CountDownLatch(1);
+		try (final var cache = new IuRefreshableCache<String, String>(
+				() -> config(Duration.ofMinutes(5L), Duration.ofMinutes(30L), Duration.ofSeconds(10L), 4), key -> {
+					if (!key.equals("embedded"))
+						return "root";
+					started.countDown();
+					release.await(5L, TimeUnit.SECONDS);
+					return "direct";
+				}, key -> publishesEmbedded())) {
+
+			final var outcome = new AtomicReference<Object>();
+			final var waiter = caller(cache, "embedded", outcome);
+			assertTrue(started.await(5L, TimeUnit.SECONDS));
+			awaitParked(List.of(waiter));
+
+			assertEquals("root", cache.apply("root"));
+			waiter.join(5000L);
+			release.countDown();
+
+			assertEquals("published", outcome.get());
+		}
+	}
+
+	@Test
+	public void testFirstLoadWaiterJoinsTheRefreshThatReplacedAnInvalidatedOne() throws Throwable {
+		final var started = new CountDownLatch(1);
+		final var calls = new AtomicInteger();
+		try (final var cache = new IuRefreshableCache<String, String>(
+				() -> config(Duration.ofMinutes(5L), Duration.ofMinutes(30L), Duration.ofSeconds(10L), 4), key -> {
+					if (key.equals("write"))
+						return "ok";
+					final var call = calls.incrementAndGet();
+					if (call == 1) {
+						started.countDown();
+						// interrupted when the invalidation abandons this call
+						new CountDownLatch(1).await(5L, TimeUnit.SECONDS);
+					}
+					return "read/" + call;
+				}, key -> key.equals("write") ? new IuRefreshableCacheHint<String, String>() {
+					@Override
+					public boolean shouldClear(String candidate) {
+						return candidate.equals("write") || candidate.equals("read");
+					}
+				} : IuRefreshableCacheHint.useDefaults())) {
+
+			final var outcome = new AtomicReference<Object>();
+			final var waiter = caller(cache, "read", outcome);
+			assertTrue(started.await(5L, TimeUnit.SECONDS));
+			awaitParked(List.of(waiter));
+
+			assertEquals("ok", cache.apply("write"));
+
+			// abandons the first call and dispatches its replacement
+			assertEquals("read/2", cache.apply("read"));
+			waiter.join(5000L);
+
+			assertEquals("read/2", outcome.get());
+			// the same invalidation does not abandon the replacement once it is cached
+			assertEquals("read/2", cache.apply("read"));
+			assertEquals(2, calls.get());
+		}
+	}
+
+	@Test
+	public void testCancellationThrownByTheRefreshFunctionIsNotMistakenForSupersession() throws Throwable {
+		final var calls = new AtomicInteger();
+		final var inner = new CancellationException("inner");
+		try (final var cache = cache(config(Duration.ofMinutes(5L), Duration.ofMinutes(30L)), key -> {
+			calls.incrementAndGet();
+			throw inner;
+		})) {
+			// the call ran to completion and failed: its own failure is surfaced, not
+			// retried as though the invocation had been superseded
+			assertSame(inner, assertThrows(CancellationException.class, () -> cache.apply("k")));
+			assertEquals(1, calls.get());
+		}
+	}
+
+	@Test
+	public void testSupersededFirstLoadRetriedUncachedIsBoundedByTheFirstCallTtl() throws Throwable {
+		final var waiterName = "superseded-waiter";
+		final var waiterConfigReads = new AtomicInteger();
+		final var waiterHintReads = new AtomicInteger();
+		final var started = new CountDownLatch(1);
+		final var release = new CountDownLatch(1);
+		try (final var cache = new IuRefreshableCache<String, String>(() -> {
+			// the waiter's first lookup reads a short call TTL; every later read, its
+			// own retry included, reads one far longer
+			final var first = Thread.currentThread().getName().equals(waiterName)
+					&& waiterConfigReads.getAndIncrement() == 0;
+			return config(Duration.ofMinutes(5L), Duration.ofMinutes(30L),
+					first ? Duration.ofMillis(500L) : Duration.ofSeconds(30L), 4);
+		}, key -> {
+			started.countDown();
+			release.await(30L, TimeUnit.SECONDS);
+			return "direct";
+		}, key -> Thread.currentThread().getName().equals(waiterName) && waiterHintReads.getAndIncrement() > 0
+				// the retry skips the cache, so it waits on an uncached call
+				? null
+				: IuRefreshableCacheHint.useDefaults())) {
+
+			final var outcome = new AtomicReference<Object>();
+			final var waiter = new Thread(() -> {
+				try {
+					outcome.set(cache.apply("k"));
+				} catch (Throwable e) {
+					outcome.set(e);
+				}
+			}, waiterName);
+			final var begin = System.nanoTime();
+			waiter.start();
+			assertTrue(started.await(5L, TimeUnit.SECONDS));
+			awaitParked(List.of(waiter));
+
+			// supersedes the first load; the waiter's retry runs uncached
+			assertTrue(cache.publish("k", "published", cache.mark()));
+			waiter.join(10000L);
+			final var elapsed = Duration.ofNanos(System.nanoTime() - begin);
+			release.countDown();
+
+			assertInstanceOf(TimeoutException.class, outcome.get());
+			assertTrue(elapsed.compareTo(Duration.ofSeconds(5L)) < 0, () -> "waited " + elapsed);
+		}
+	}
+
+	@Test
+	public void testClearAllRetainsAnInvalidationThatFollowsIt() throws Throwable {
+		try (final var cache = cache(config(Duration.ofMinutes(5L), Duration.ofMinutes(30L)), key -> key)) {
+			final var queue = hintQueue(cache);
+			final var f = IuRefreshableCache.class.getDeclaredField("eventSeq");
+			f.setAccessible(true);
+			final var eventSeq = (AtomicLong) f.get(cache);
+
+			final IuRefreshableCacheHint<String, String> hint = new IuRefreshableCacheHint<>() {
+				@Override
+				public boolean shouldClear(String candidate) {
+					return candidate.equals("target");
+				}
+			};
+			cache.invalidate(hint);
+			eventSeq.incrementAndGet();
+			cache.invalidate(hint);
+			assertEquals(2, queue.size());
+
+			// the clear claims position 2, as though the second event (position 3) had
+			// been raised concurrently with it, after the clear but before its drain
+			eventSeq.set(1L);
+			cache.invalidate(IuRefreshableCacheHint.clearAll());
+			assertEquals(1, queue.size(), "clear-all discarded an invalidation that follows it");
 		}
 	}
 }

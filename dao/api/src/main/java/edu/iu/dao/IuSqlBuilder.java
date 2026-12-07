@@ -125,16 +125,27 @@ public interface IuSqlBuilder {
 	 * Builds one key criterion for each supplied property.
 	 *
 	 * <p>
-	 * Keys matching mapped bean property names use the mapped, qualified column
-	 * reference. Other keys are normalized and used as SQL identifiers. Each
-	 * non-null value produces an equality placeholder; null produces
-	 * {@code IS NULL}, except mapped {@link SpaceForNull} properties produce an
-	 * equality comparison to a single space.
+	 * Each key must name a mapped bean property, or the physical column of one
+	 * (case-insensitively), and the criterion uses that mapping's own qualified
+	 * column reference. Each non-null value produces an equality placeholder, an
+	 * {@link Iterable} value an {@code IN} list of placeholders; null produces
+	 * {@code IS NULL}, except {@link SpaceForNull} properties produce an equality
+	 * comparison to a single space.
+	 * </p>
+	 *
+	 * <p>
+	 * <strong>Security note:</strong> neither a key nor a value is ever emitted
+	 * as SQL text. A key that names no mapping is rejected rather than used as an
+	 * identifier, so a map built from untrusted input, e.g. request parameters, can
+	 * select only by mapped columns and cannot alter the statement. Values are
+	 * always bound through {@link #getBeanKeyArgs(Class, Map)}.
 	 * </p>
 	 *
 	 * @param entityClass entity class
 	 * @param properties  property or column values in criterion order
 	 * @return one key criterion fragment for every map entry
+	 * @throws IllegalArgumentException if a key names no mapped property or column;
+	 *                                  thrown when the result is iterated
 	 */
 	Iterable<String> getBeanKeyCriteria(Class<?> entityClass, Map<String, ?> properties);
 
@@ -149,15 +160,15 @@ public interface IuSqlBuilder {
 	 * </p>
 	 *
 	 * <p>
-	 * A value whose key names a mapped column is prepared for binding the same way
-	 * that column's own value is by {@link #getForSql(Object, String)}. A key that
-	 * names no mapped column has nothing to prepare it against, and is bound as
-	 * supplied.
+	 * Each value is prepared for binding the same way its column's own value is by
+	 * {@link #getForSql(Object, String)}. Keys are resolved as
+	 * {@link #getBeanKeyCriteria(Class, Map)} resolves them.
 	 * </p>
 	 *
 	 * @param entityClass entity class
 	 * @param properties  property or column values in criterion order
 	 * @return non-null bind arguments in map iteration order
+	 * @throws IllegalArgumentException if a key names no mapped property or column
 	 */
 	Iterable<?> getBeanKeyArgs(Class<?> entityClass, Map<String, ?> properties);
 
@@ -279,7 +290,10 @@ public interface IuSqlBuilder {
 	 * entity values only. Never pass raw user input as the value parameter. For
 	 * user-controlled criteria, use parameterized queries via
 	 * {@link #getBeanKeyCriteria(Class, Map)} and
-	 * {@link #getBeanKeyArgs(Class, Map)} instead.
+	 * {@link #getBeanKeyArgs(Class, Map)} instead, which bind every value and
+	 * accept only mapped property or column names as keys; user input may supply
+	 * the values of such a map, but only an allow-listed set of names should
+	 * supply its keys.
 	 * </p>
 	 * 
 	 * @param o value

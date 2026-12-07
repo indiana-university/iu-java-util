@@ -6,18 +6,18 @@
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions are met:
- * 
+ *
  * - Redistributions of source code must retain the above copyright notice, this
  *   list of conditions and the following disclaimer.
- * 
+ *
  * - Redistributions in binary form must reproduce the above copyright notice,
  *   this list of conditions and the following disclaimer in the documentation
  *   and/or other materials provided with the distribution.
- * 
+ *
  * - Neither the name of the copyright holder nor the names of its
  *   contributors may be used to endorse or promote products derived from
  *   this software without specific prior written permission.
- * 
+ *
  * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
  * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
  * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
@@ -29,66 +29,23 @@
  * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-package iu.client;
+package edu.iu.type.testresources.override.other;
 
-import java.time.LocalDateTime;
-import java.time.ZoneId;
-import java.util.Date;
-import java.util.SimpleTimeZone;
-import java.util.TimeZone;
-
-import edu.iu.client.IuJsonAdapter;
-import jakarta.json.JsonValue;
-import jakarta.json.stream.JsonGenerator;
-import jakarta.json.stream.JsonParser;
+import edu.iu.type.testresources.override.PackageBase;
+import edu.iu.type.testresources.override.PackageInterceptor;
+import jakarta.interceptor.InvocationContext;
 
 /**
- * Implements {@link IuJsonAdapter} for {@link Date}
+ * Declares a method with the same signature as the package-private
+ * {@code @AroundInvoke} method of {@link PackageInterceptor}, from another
+ * package, so does not override it.
  */
-class TimeZoneJsonAdapter implements IuJsonAdapter<TimeZone> {
+@SuppressWarnings("javadoc")
+public class OtherPackageInterceptor extends PackageInterceptor {
 
-	/**
-	 * Singleton instance.
-	 */
-	static final TimeZoneJsonAdapter INSTANCE = new TimeZoneJsonAdapter();
-
-	private TimeZoneJsonAdapter() {
-	}
-
-	@Override
-	public TimeZone fromJson(JsonValue value) {
-		return fromText(TextJsonAdapter.INSTANCE.fromJson(value));
-	}
-
-	@Override
-	public JsonValue toJson(TimeZone value) {
-		if (value == null)
-			return JsonValue.NULL;
-		else
-			return TextJsonAdapter.INSTANCE.toJson(value.getID());
-	}
-
-	@Override
-	public TimeZone read(JsonParser parser) {
-		return fromText(TextJsonAdapter.INSTANCE.read(parser));
-	}
-
-	@Override
-	public void write(TimeZone value, JsonGenerator generator) {
-		if (value == null)
-			generator.writeNull();
-		else
-			generator.write(value.getID());
-	}
-
-	private TimeZone fromText(String text) {
-		if (text == null)
-			return null;
-		else {
-			final var id = ZoneId.of(text);
-			final var now = LocalDateTime.now().atZone(id);
-			return new SimpleTimeZone(now.getOffset().getTotalSeconds() * 1000, id.getId());
-		}
+	Object around(InvocationContext ctx) throws Exception {
+		PackageBase.LOG.add("other around");
+		return ctx.proceed();
 	}
 
 }

@@ -397,7 +397,13 @@ class ColumnMetaData {
 	 *
 	 * <ul>
 	 * <li>Returns {@code null} for a single space ({@code " "}) when
-	 * {@link #spaceForNull} is {@code true}.</li>
+	 * {@link #spaceForNull} is {@code true}, or for any other text that is entirely
+	 * blank, which is how a fixed-width {@code CHAR(n)} column reads back the
+	 * single space it stored.</li>
+	 * <li>Strips the trailing blanks a fixed-width {@code CHAR(n)} column pads its
+	 * value with before parsing text into a {@link URI}, a {@link Duration}, a
+	 * boolean flag, or an enum constant. Text read into a {@link String} member is
+	 * left as the database answered it.</li>
 	 * <li>Converts {@link java.sql.Timestamp} to {@link java.time.Instant} for a
 	 * member declared as an {@code Instant}.</li>
 	 * <li>Parses ISO-8601 text into a {@link Duration}, or converts numeric seconds
@@ -427,8 +433,10 @@ class ColumnMetaData {
 	 * @return value converted to {@link #javaType}
 	 */
 	Object normalizeResult(Object value) {
+		// a fixed-width CHAR(n) column pads the single space to n blanks
 		if (spaceForNull //
-				&& " ".equals(value))
+				&& value instanceof String text //
+				&& text.isBlank())
 			return null;
 
 		// A primitive javaType is never an instance of its own boxed value, so this
@@ -437,8 +445,10 @@ class ColumnMetaData {
 				|| javaType.isInstance(value))
 			return value;
 
+		// text parsed into another type is read without the trailing blanks a
+		// fixed-width CHAR(n) column pads it with
 		if (javaType == URI.class && value instanceof String uri)
-			return URI.create(uri);
+			return URI.create(uri.stripTrailing());
 
 		if (javaType == Instant.class //
 				&& value instanceof Timestamp timestamp)
@@ -446,14 +456,14 @@ class ColumnMetaData {
 
 		if (javaType == Duration.class) {
 			if (value instanceof String text)
-				return Duration.parse(text);
+				return Duration.parse(text.stripTrailing());
 			if (value instanceof Number seconds)
 				return Duration.ofSeconds(seconds.longValue());
 		}
 
 		if ((javaType == Boolean.class || javaType == boolean.class) //
 				&& value instanceof String flag)
-			return "Y".equalsIgnoreCase(flag);
+			return "Y".equalsIgnoreCase(flag.stripTrailing());
 
 		// Reading as the declared SQL type leaves whatever it produced still to be
 		// narrowed to the member's own type: a NUMBER column read as the driver's

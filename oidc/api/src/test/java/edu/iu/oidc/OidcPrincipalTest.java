@@ -52,6 +52,8 @@ import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentMatchers;
 
+import edu.iu.jwt.IuAuthorizationDetails;
+
 @SuppressWarnings("javadoc")
 public class OidcPrincipalTest {
 
@@ -177,6 +179,7 @@ public class OidcPrincipalTest {
 
 		assertFalse(principal.hasScope(List.of("openid")));
 		assertFalse(principal.hasRole(List.of("admin")));
+		assertFalse(principal.getAuthorizationDetails(IuAuthorizationDetails.class, "type").iterator().hasNext());
 	}
 
 	@Test

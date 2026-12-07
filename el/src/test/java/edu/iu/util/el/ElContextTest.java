@@ -142,7 +142,7 @@ public class ElContextTest {
 	}
 
 	@Test
-	public void testCompleteInvokesCallbackThenEscapesResult() {
+	public void testCompleteEscapesResultThenInvokesCallback() {
 		final var completed = new AtomicReference<JsonValue>();
 		final var context = new ElContext(null, JsonValue.NULL, "expression", completed::set);
 		final var result = Json.createValue("<strong>value</strong>");
@@ -150,8 +150,32 @@ public class ElContextTest {
 
 		context.complete();
 
-		assertSame(result, completed.get());
 		assertEquals("&lt;strong&gt;value&lt;/strong&gt;", ((JsonString) context.getResult()).getString());
+		assertSame(context.getResult(), completed.get());
+	}
+
+	@Test
+	public void testCompleteDoesNotEscapeMatchOperand() {
+		final var context = new ElContext(JsonValue.NULL, "expression");
+		context.setResult(Json.createValue("<b>"));
+		context.setMatchResult(Json.createValue("<b>"));
+
+		context.complete();
+
+		assertSame(JsonValue.TRUE, context.getResult());
+	}
+
+	@Test
+	public void testSetCompletedResultMarksRaw() {
+		final var context = new ElContext(JsonValue.NULL, "expression");
+		final var result = Json.createValue("&lt;b&gt;");
+		context.setMatchResult(JsonValue.TRUE);
+		context.setCompletedResult(result);
+
+		context.complete();
+
+		assertTrue(context.isRaw());
+		assertSame(result, context.getResult());
 	}
 
 	@Test

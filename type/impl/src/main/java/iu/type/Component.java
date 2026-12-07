@@ -160,6 +160,12 @@ class Component implements IuComponent {
 	 * introspected, so its attributes are not visible to its subtypes and are not
 	 * referenced.
 	 * </p>
+	 * <p>
+	 * A reference to a {@literal @}Resource setter skips instances of a subtype
+	 * that overrides the setter (see
+	 * {@link DeclaredAttribute#isWriteOverridden(Class)}); an annotated override
+	 * is referenced by the overriding type.
+	 * </p>
 	 *
 	 * @param parent             parent component, may be null
 	 * @param indexedTypes       types indexed for this component

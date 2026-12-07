@@ -38,9 +38,12 @@ import java.lang.reflect.Type;
 import java.lang.reflect.TypeVariable;
 import java.lang.reflect.WildcardType;
 import java.util.Arrays;
+import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -261,27 +264,49 @@ public final class GenericTypes {
 	/**
 	 * Gets the item type of a collection type: array component type,
 	 * iterable/collection item type, or map value type.
-	 * 
+	 *
+	 * <p>
+	 * A type variable or wildcard is replaced by its upper bound first. The item
+	 * type is then the argument {@code type} supplies to {@link Map}'s value
+	 * parameter or to the element parameter of {@link Iterable},
+	 * {@link Iterator}, {@link Enumeration}, {@link Stream}, or {@link Optional},
+	 * however many type parameters of its own {@code type} declares and in
+	 * whatever order. So {@code Names extends ArrayList<String>} has item
+	 * {@code String}, and {@code Pair<K, V> extends ArrayList<V>} has item
+	 * {@code V}'s argument. An element parameter {@code type} leaves unbound, as on
+	 * a raw type, is replaced by its upper bound.
+	 * </p>
+	 *
 	 * @param type generic type
 	 * @return item type; Object.class if unknown
 	 */
 	public static Type item(Type type) {
-		if (type instanceof Class) {
-			final var c = (Class<?>) type;
-			if (c.isArray())
-				return ((Class<?>) type).getComponentType();
-			else
-				return Object.class;
-		} else if (type instanceof GenericArrayType)
-			return ((GenericArrayType) type).getGenericComponentType();
+		type = upperBound(type);
+
+		final var component = componentType(type);
+		if (component != null)
+			return component;
+
+		final var raw = erase(type);
+		final Type item;
+		if (Map.class.isAssignableFrom(raw))
+			item = typeArguments(type, Map.class)[1];
 		else {
-			final var p = (ParameterizedType) type;
-			final var raw = erase(p);
-			if (Map.class.isAssignableFrom(raw))
-				return p.getActualTypeArguments()[1];
-			else
-				return p.getActualTypeArguments()[0];
+			final var container = Stream.of(Iterable.class, Iterator.class, Enumeration.class, Stream.class, Optional.class) //
+					.filter(c -> c.isAssignableFrom(raw)) //
+					.findFirst();
+			if (container.isEmpty())
+				return Object.class;
+			item = typeArguments(type, container.get())[0];
 		}
+
+		if (item instanceof TypeVariable //
+				&& ((TypeVariable<?>) item).getGenericDeclaration() instanceof Class //
+				&& ((Class<?>) ((TypeVariable<?>) item).getGenericDeclaration()).isAssignableFrom(raw))
+			// declared by type's own hierarchy, so nothing supplied an argument for it
+			return upperBound(item);
+		else
+			return item;
 	}
 
 	private static boolean argumentMatches(Type pattern, Type argument) {
