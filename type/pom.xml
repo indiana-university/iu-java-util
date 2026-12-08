@@ -38,7 +38,7 @@ IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 	<parent>
 		<groupId>edu.iu.util</groupId>
 		<artifactId>iu-java-parent</artifactId>
-		<version>7.1.1-SNAPSHOT</version>
+		<version>7.1.1</version>
 	</parent>
 
 	<artifactId>iu-java-type-parent</artifactId>
