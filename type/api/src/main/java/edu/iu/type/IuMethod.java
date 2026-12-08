@@ -55,7 +55,12 @@ public interface IuMethod<D, R> extends IuNamedElement<D>, IuExecutable<D, R> {
 
 	/**
 	 * Executes a method.
-	 * 
+	 *
+	 * <p>
+	 * Runs the interceptors that apply to the method, unless the method is static,
+	 * private, or a lifecycle callback (see {@link edu.iu.type}).
+	 * </p>
+	 *
 	 * @param arguments argument values; when {@link #isStatic()} returns false, the
 	 *                  first argument <em>must</em> be the instance to invoke the
 	 *                  method on.
@@ -64,5 +69,12 @@ public interface IuMethod<D, R> extends IuNamedElement<D>, IuExecutable<D, R> {
 	 */
 	@Override
 	R exec(Object... arguments) throws Exception;
+
+	/**
+	 * Determines if this is a public method.
+	 *
+	 * @return true if public; else false
+	 */
+	boolean isPublic();
 
 }

@@ -47,15 +47,19 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Logger;
 
-import edu.iu.IuCacheMap;
 import edu.iu.IuException;
+import edu.iu.IuRefreshableCache;
+import edu.iu.IuRefreshableCacheConfiguration;
+import edu.iu.IuRefreshableCacheHint;
 import edu.iu.IuRuntimeEnvironment;
 import edu.iu.UnsafeConsumer;
+import edu.iu.UnsafeFunction;
 import edu.iu.client.HttpException;
 import edu.iu.client.HttpResponseHandler;
 import edu.iu.client.IuHttp;
@@ -86,7 +90,8 @@ public final class Vault implements IuVault {
 	}
 
 	/**
-	 * Implements {@link IuVault#of(Properties, Function)}.
+	 * Implements {@link IuVault#of(Properties, jakarta.json.bind.Jsonb)}, and
+	 * {@link IuVault#RUNTIME} with the IU default conversions.
 	 * 
 	 * @param properties   optional property overrides
 	 * @param valueAdapter value adapter function
@@ -101,18 +106,13 @@ public final class Vault implements IuVault {
 				throw new NullPointerException("Missing iu.vault.endpoint");
 		}
 
-		final var cacheTtl = prop(properties, "iu.vault.cacheTtl", Duration::parse);
-		final Map<String, JsonObject> secretCache;
-		if (cacheTtl == null)
-			secretCache = null;
-		else
-			secretCache = new IuCacheMap<>(cacheTtl);
+		final var cacheConfig = cacheConfiguration(prop(properties, "iu.vault.cacheTtl", Duration::parse));
 
 		final var secretNames = prop(properties, "iu.vault.secrets", a -> a.split(","));
 		final var token = prop(properties, "iu.vault.token", a -> a);
 		final var cubbyhole = "true".equals(prop(properties, "iu.vault.cubbyhole", a -> a));
 		if (token != null)
-			return new Vault(endpoint, secretNames, token, cubbyhole, valueAdapter, secretCache);
+			return new Vault(endpoint, secretNames, token, cubbyhole, valueAdapter, cacheConfig);
 		else {
 			final var loginEndpoint = Objects.requireNonNull( //
 					prop(properties, "iu.vault.loginEndpoint", URI::create),
@@ -124,10 +124,9 @@ public final class Vault implements IuVault {
 
 			if (kubeRole != null) {
 				// Use Kubernetes authentication
-				final var effectiveTokenPath = tokenPath != null ? tokenPath
-						: "/var/run/secrets/tokens/vault-jwt";
+				final var effectiveTokenPath = tokenPath != null ? tokenPath : "/var/run/secrets/tokens/vault-jwt";
 				return new Vault(endpoint, secretNames, loginEndpoint, AuthType.KUBERNETES, kubeRole,
-						effectiveTokenPath, cubbyhole, valueAdapter, secretCache);
+						effectiveTokenPath, cubbyhole, valueAdapter, cacheConfig);
 			} else {
 				// Use AppRole authentication
 				final var roleId = Objects.requireNonNull( //
@@ -136,9 +135,35 @@ public final class Vault implements IuVault {
 						prop(properties, "iu.vault.secretId", a -> a), "Missing iu.vault.secretId");
 
 				return new Vault(endpoint, secretNames, loginEndpoint, AuthType.APPROLE, roleId, secretId, cubbyhole,
-						valueAdapter, secretCache);
+						valueAdapter, cacheConfig);
 			}
 		}
+	}
+
+	/**
+	 * Creates the refresh-ahead cache configuration for a Vault cache lifetime.
+	 *
+	 * <p>
+	 * A configured cache refreshes after half of its lifetime, leaving the other
+	 * half to serve the last good value while Vault is unavailable. A null lifetime
+	 * disables caching.
+	 * </p>
+	 *
+	 * @param cacheTtl cache lifetime; null to disable caching
+	 * @return cache configuration
+	 */
+	static IuRefreshableCacheConfiguration cacheConfiguration(Duration cacheTtl) {
+		return new IuRefreshableCacheConfiguration() {
+			@Override
+			public Duration getRefreshTtl() {
+				return cacheTtl == null ? null : cacheTtl.dividedBy(2L);
+			}
+
+			@Override
+			public Duration getCacheTtl() {
+				return cacheTtl;
+			}
+		};
 	}
 
 	/**
@@ -169,6 +194,11 @@ public final class Vault implements IuVault {
 		return IuRuntimeEnvironment.envOptional(name, textToValueFunction);
 	}
 
+	/**
+	 * How long a login request waits for the login endpoint to respond.
+	 */
+	static final Duration LOGIN_TIMEOUT = Duration.ofSeconds(30L);
+
 	private final URI endpoint;
 	private final String[] secretNames;
 	private final URI loginEndpoint;
@@ -177,13 +207,31 @@ public final class Vault implements IuVault {
 	private final String tokenInfo;
 	private final boolean cubbyhole;
 	private final Function<Type, IuJsonAdapter<?>> valueAdapter;
-	private final Map<String, JsonObject> secretCache;
+	private final IuRefreshableCache<String, JsonObject> secretCache;
 
+	// guards token and tokenExpires: the expiry check, the login replacing an
+	// expired token, and the read of the token a request sends happen under one
+	// lock, so concurrent requests neither see a token nulled between check and use
+	// nor each log in separately; the login is bounded by LOGIN_TIMEOUT so the
+	// lock is always released, and waiters acquire it interruptibly
+	private final ReentrantLock tokenLock = new ReentrantLock();
 	private String token;
 	private Instant tokenExpires;
 
-	private Vault(URI endpoint, String[] secretNames, String token, boolean cubbyhole,
-			Function<Type, IuJsonAdapter<?>> valueAdapter, Map<String, JsonObject> secretCache) {
+	/**
+	 * Unit test constructor.
+	 * 
+	 * @param endpoint     Vault URI
+	 * @param secretNames  secret names
+	 * @param token        static token
+	 * @param cubbyhole    cubbyhole flag
+	 * @param valueAdapter JSON adapter function
+	 * @param cacheConfig  cache configuration
+	 * @param cacheReader  cache function
+	 */
+	Vault(URI endpoint, String[] secretNames, String token, boolean cubbyhole,
+			Function<Type, IuJsonAdapter<?>> valueAdapter, IuRefreshableCacheConfiguration cacheConfig,
+			UnsafeFunction<String, JsonObject> cacheReader) {
 		this.endpoint = endpoint;
 		this.secretNames = secretNames;
 		this.token = token;
@@ -193,12 +241,17 @@ public final class Vault implements IuVault {
 		this.tokenInfo = null;
 		this.cubbyhole = cubbyhole;
 		this.valueAdapter = valueAdapter;
-		this.secretCache = secretCache;
+		secretCache = newSecretCache(cacheConfig, cacheReader == null ? this::readSecret : cacheReader);
+	}
+
+	private Vault(URI endpoint, String[] secretNames, String token, boolean cubbyhole,
+			Function<Type, IuJsonAdapter<?>> valueAdapter, IuRefreshableCacheConfiguration cacheConfig) {
+		this(endpoint, secretNames, token, cubbyhole, valueAdapter, cacheConfig, null);
 	}
 
 	private Vault(URI endpoint, String[] secretNames, URI loginEndpoint, AuthType authType, String roleInfo,
 			String tokenInfo, boolean cubbyhole, Function<Type, IuJsonAdapter<?>> valueAdapter,
-			Map<String, JsonObject> secretCache) {
+			IuRefreshableCacheConfiguration cacheConfig) {
 		this.endpoint = endpoint;
 		this.secretNames = secretNames;
 		this.token = null;
@@ -208,7 +261,15 @@ public final class Vault implements IuVault {
 		this.tokenInfo = tokenInfo;
 		this.cubbyhole = cubbyhole;
 		this.valueAdapter = valueAdapter;
-		this.secretCache = secretCache;
+		secretCache = newSecretCache(cacheConfig, this::readSecret);
+	}
+
+	private IuRefreshableCache<String, JsonObject> newSecretCache(IuRefreshableCacheConfiguration cacheConfig,
+			UnsafeFunction<String, JsonObject> cacheReader) {
+		if (cacheConfig.getRefreshTtl() == null)
+			return null;
+
+		return new IuRefreshableCache<>(() -> cacheConfig, cacheReader, a -> IuRefreshableCacheHint.useDefaults());
 	}
 
 	@Override
@@ -243,8 +304,7 @@ public final class Vault implements IuVault {
 				return secret.get(name, type);
 		}
 
-		throw new IllegalArgumentException(
-				name + " not found in Vault using " + endpoint + '/' + Arrays.toString(secretNames));
+		return null;
 	}
 
 	@Override
@@ -269,22 +329,29 @@ public final class Vault implements IuVault {
 			convertMetadata = a -> a.getJsonObject("metadata");
 		}
 
+		// the raw, unsplit document data and metadata are both read out of -- one
+		// call, rather than one each, so a merge patch always pairs the data it
+		// patches with the metadata (and CAS version) that actually describes it,
+		// even when the cache refreshes between what would otherwise be two
+		// independent reads
+		final Supplier<JsonObject> rawSupplier;
 		if (secretCache == null) {
 			ref = new Ref();
 			ref.data = readSecret(secret);
-			dataSupplier = () -> convertData.apply(ref.data);
-			metadataSupplier = () -> convertMetadata.apply(ref.data);
+			rawSupplier = () -> ref.data;
 		} else {
 			ref = null;
-			dataSupplier = () -> convertData.apply(readSecretUsingCache(secret));
-			metadataSupplier = () -> convertMetadata.apply(readSecretUsingCache(secret));
+			rawSupplier = () -> IuException.unchecked(secret, secretCache);
 		}
+		dataSupplier = () -> convertData.apply(rawSupplier.get());
+		metadataSupplier = () -> convertMetadata.apply(rawSupplier.get());
 
 		final Consumer<JsonObject> mergePatchConsumer;
 
 		mergePatchConsumer = mergePatch -> IuException.unchecked(() -> {
-			final var data = dataSupplier.get();
-			final var metadata = metadataSupplier.get();
+			final var raw = rawSupplier.get();
+			final var data = convertData.apply(raw);
+			final var metadata = convertMetadata.apply(raw);
 
 			final var updatedData = IuJson.PROVIDER.createMergePatch(mergePatch).apply(data).asJsonObject();
 
@@ -318,21 +385,20 @@ public final class Vault implements IuVault {
 			final var delete = mergePatch.values().stream().allMatch(JsonValue.NULL::equals);
 			LOG.config(() -> "vault:" + (delete ? "delete:" : "set:") + dataUri + ":" + mergePatch.keySet());
 
+			final var mark = secretCache == null ? 0L : secretCache.mark();
 			final var updated = readSecret(secret);
 			if (secretCache == null)
 				ref.data = updated;
 			else
-				secretCache.put(secret, updated);
+				secretCache.publish(secret, updated, mark);
 		});
 
 		return new VaultSecret(secret, dataUri, dataSupplier, metadataSupplier, mergePatchConsumer, valueAdapter);
 	}
 
-	private JsonObject readSecretUsingCache(String secret) {
-		var data = secretCache.get(secret);
-		if (data == null)
-			secretCache.put(secret, data = readSecret(secret));
-		return data;
+	@Override
+	public String toString() {
+		return "Vault [endpoint=" + endpoint + ", secretNames=" + Arrays.toString(secretNames) + "]";
 	}
 
 	/**
@@ -346,7 +412,9 @@ public final class Vault implements IuVault {
 			try {
 				return IuHttp.send(dataUri(secret), this::authorize, IuHttp.READ_JSON_OBJECT).getJsonObject("data");
 			} catch (HttpException e) {
-				if (e.getResponse().statusCode() == 404)
+				final var errorResponse = e.getResponse();
+				if (errorResponse != null //
+						&& errorResponse.statusCode() == 404)
 					if (cubbyhole)
 						return IuJson.object().build();
 					else
@@ -378,6 +446,7 @@ public final class Vault implements IuVault {
 	}
 
 	private void approle(HttpRequest.Builder requestBuilder) {
+		requestBuilder.timeout(LOGIN_TIMEOUT);
 		final var payload = IuJson.object();
 		payload.add("role_id", roleInfo);
 		payload.add("secret_id", tokenInfo);
@@ -386,7 +455,9 @@ public final class Vault implements IuVault {
 	}
 
 	private void kubeauth(HttpRequest.Builder requestBuilder) {
+		requestBuilder.timeout(LOGIN_TIMEOUT);
 		final String jwt = IuException.unchecked(() -> Files.readString(Path.of(tokenInfo), StandardCharsets.UTF_8));
+		LOG.fine(roleInfo + " jwt length " + jwt.length());
 		final var payload = IuJson.object();
 		payload.add("jwt", jwt);
 		payload.add("role", roleInfo);
@@ -395,28 +466,54 @@ public final class Vault implements IuVault {
 	}
 
 	private void authorize(HttpRequest.Builder requestBuilder) {
-		if (tokenExpires != null //
-				&& Instant.now().isAfter(tokenExpires))
-			token = null;
+		requestBuilder.header("X-Vault-Token", token());
+	}
 
-		if (token == null) {
-			// Determine which authentication method to use
-			final UnsafeConsumer<HttpRequest.Builder> authMethod;
-			if (authType == AuthType.KUBERNETES)
-				authMethod = this::kubeauth;
-			else
-				authMethod = this::approle;
+	/**
+	 * Gets the token to send with a request, logging in first if there is none or
+	 * it has expired.
+	 *
+	 * <p>
+	 * Thread-safe: concurrent callers wait for a login in progress and send the
+	 * token it obtains, rather than each logging in. A login request times out
+	 * after {@link #LOGIN_TIMEOUT}, so a login endpoint that never responds holds
+	 * up other callers no longer than that, and a caller waiting for a login in
+	 * progress may be interrupted, failing without a token.
+	 * </p>
+	 *
+	 * @return Vault token
+	 * @throws IllegalStateException if interrupted while waiting for a login in
+	 *                               progress, with the
+	 *                               {@link InterruptedException} as its cause
+	 */
+	String token() {
+		IuException.unchecked(tokenLock::lockInterruptibly);
+		try {
+			if (tokenExpires != null //
+					&& Instant.now().isAfter(tokenExpires))
+				token = null;
 
-			final var authResponse = IuException.unchecked( //
-					() -> IuHttp.send(loginEndpoint, authMethod, IuHttp.READ_JSON_OBJECT) //
-							.getJsonObject("auth"));
+			if (token == null) {
+				// Determine which authentication method to use
+				final UnsafeConsumer<HttpRequest.Builder> authMethod;
+				if (authType == AuthType.KUBERNETES)
+					authMethod = this::kubeauth;
+				else
+					authMethod = this::approle;
 
-			tokenExpires = Instant.now().truncatedTo(ChronoUnit.SECONDS)
-					.plusSeconds(authResponse.getInt("lease_duration", 0));
-			token = authResponse.getString("client_token");
+				final var authResponse = IuException.unchecked( //
+						() -> IuHttp.send(loginEndpoint, authMethod, IuHttp.READ_JSON_OBJECT) //
+								.getJsonObject("auth"));
+
+				tokenExpires = Instant.now().truncatedTo(ChronoUnit.SECONDS)
+						.plusSeconds(authResponse.getInt("lease_duration", 0));
+				token = authResponse.getString("client_token");
+			}
+
+			return token;
+		} finally {
+			tokenLock.unlock();
 		}
-
-		requestBuilder.header("X-Vault-Token", token);
 	}
 
 }

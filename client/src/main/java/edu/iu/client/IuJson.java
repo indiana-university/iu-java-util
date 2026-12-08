@@ -126,6 +126,15 @@ public class IuJson {
 
 	/**
 	 * Wraps a JSON object in a java interface.
+	 *
+	 * <p>
+	 * The proxy's {@link Object#toString() toString()} renders the JSON object it
+	 * wraps, every value included, and downstream code relies on it to publish the
+	 * document. A proxy wrapping secrets &mdash; a configuration interface bound to
+	 * a Vault secret, a credential, a token &mdash; therefore exposes them wherever
+	 * it is converted to a string: do not log it, concatenate it into a message, or
+	 * include it in an exception.
+	 * </p>
 	 * 
 	 * @param <T>             target interface type
 	 * @param value           value
@@ -138,6 +147,15 @@ public class IuJson {
 
 	/**
 	 * Wraps a JSON object in a java interface.
+	 *
+	 * <p>
+	 * The proxy's {@link Object#toString() toString()} renders the JSON object it
+	 * wraps, every value included, and downstream code relies on it to publish the
+	 * document. A proxy wrapping secrets &mdash; a configuration interface bound to
+	 * a Vault secret, a credential, a token &mdash; therefore exposes them wherever
+	 * it is converted to a string: do not log it, concatenate it into a message, or
+	 * include it in an exception.
+	 * </p>
 	 * 
 	 * @param <T>             target interface type
 	 * @param value           value
@@ -149,7 +167,67 @@ public class IuJson {
 	 */
 	public static <T> T wrap(JsonObject value, Class<T> targetInterface,
 			Function<Type, IuJsonAdapter<?>> valueAdapter) {
-		return JsonProxy.wrap(value, targetInterface, valueAdapter);
+		return wrap(value, targetInterface, IuJsonPropertyNameFormat.IDENTITY, valueAdapter);
+	}
+
+	/**
+	 * Wraps a JSON object in a java interface, reading property names in a
+	 * specific format.
+	 *
+	 * <p>
+	 * The proxy's {@link Object#toString() toString()} renders the JSON object it
+	 * wraps, every value included, and downstream code relies on it to publish the
+	 * document. A proxy wrapping secrets &mdash; a configuration interface bound to
+	 * a Vault secret, a credential, a token &mdash; therefore exposes them wherever
+	 * it is converted to a string: do not log it, concatenate it into a message, or
+	 * include it in an exception.
+	 * </p>
+	 *
+	 * @param <T>                target interface type
+	 * @param value              value
+	 * @param targetInterface    target interface class
+	 * @param propertyNameFormat format of the property names in {@code value}; a
+	 *                           getter reads only the name formatted this way
+	 * @param valueAdapter       transform function: receives a {@link JsonValue}
+	 *                           and method return type, if custom handling returns
+	 *                           an object other than the original
+	 *                           {@link JsonValue value}
+	 * @return {@link JsonProxy}
+	 */
+	public static <T> T wrap(JsonObject value, Class<T> targetInterface, IuJsonPropertyNameFormat propertyNameFormat,
+			Function<Type, IuJsonAdapter<?>> valueAdapter) {
+		return JsonProxy.wrap(value, targetInterface, propertyNameFormat, valueAdapter);
+	}
+
+	/**
+	 * Wraps indexed properties in a java interface, reading property names in a
+	 * specific format.
+	 *
+	 * <p>
+	 * A getter converts its property on first call; {@link #unwrap(Object)}
+	 * returns the object indexed, or one generated from the properties' values.
+	 * </p>
+	 *
+	 * <p>
+	 * The proxy's {@link Object#toString() toString()} renders the JSON object it
+	 * wraps, every value included, and downstream code relies on it to publish the
+	 * document. A proxy wrapping secrets &mdash; a configuration interface bound to
+	 * a Vault secret, a credential, a token &mdash; therefore exposes them wherever
+	 * it is converted to a string: do not log it, concatenate it into a message, or
+	 * include it in an exception.
+	 * </p>
+	 *
+	 * @param <T>                target interface type
+	 * @param properties         properties
+	 * @param targetInterface    target interface class
+	 * @param propertyNameFormat format of the property names in
+	 *                           {@code properties}; a getter reads only the name
+	 *                           formatted this way
+	 * @return {@link JsonProxy}
+	 */
+	public static <T> T wrap(IuJsonProperties properties, Class<T> targetInterface,
+			IuJsonPropertyNameFormat propertyNameFormat) {
+		return JsonProxy.wrap(properties, targetInterface, propertyNameFormat);
 	}
 
 	/**
@@ -160,6 +238,40 @@ public class IuJson {
 	 */
 	public static JsonObject unwrap(Object jsonProxy) {
 		return JsonProxy.unwrap(jsonProxy);
+	}
+
+	/**
+	 * Determines whether an object is a {@link JsonProxy} wrapper.
+	 *
+	 * <p>
+	 * {@code isWrapped(proxy) && !hasValue(proxy, property)} distinguishes a getter
+	 * that returned its default from one provided by the JSON value, where
+	 * {@code property} is the JSON name the getter reads: the name it declares,
+	 * else its Java property name in the wrapper's property name format. This
+	 * doesn't apply to a transient getter, which reads as absent whatever the JSON
+	 * holds.
+	 * </p>
+	 *
+	 * @param jsonProxy object to check
+	 * @return true if {@code jsonProxy} is a non-null proxy instance backed by
+	 *         {@link JsonProxy}; false otherwise
+	 */
+	public static boolean isWrapped(Object jsonProxy) {
+		return JsonProxy.isWrapped(jsonProxy);
+	}
+
+	/**
+	 * Determines whether a {@link JsonProxy} wrapper has a non-null JSON value for
+	 * a property, without converting it.
+	 *
+	 * @param jsonProxy wrapper
+	 * @param property  JSON property name, as it appears in the wrapped object;
+	 *                  not the Java property name of a getter that reads it
+	 * @return true if {@code jsonProxy} is a {@link JsonProxy} wrapper and the
+	 *         property has a value other than JSON null; false otherwise
+	 */
+	public static boolean hasValue(Object jsonProxy, String property) {
+		return JsonProxy.hasValue(jsonProxy, property);
 	}
 
 	/**

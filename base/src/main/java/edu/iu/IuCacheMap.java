@@ -41,6 +41,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.Spliterator;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -275,7 +276,12 @@ public class IuCacheMap<K, V> implements Map<K, V> {
 		public V setValue(V value) {
 			K key = getKey();
 			V oldValue = this.value;
-			entry.setValue(ref(key, value));
+
+			// replaced in place, so a traversal in progress over the backing map is
+			// not disturbed, then cleared to cancel its pending expiration. The
+			// backing map holds no null values, so there is always one to release.
+			entry.setValue(ref(key, value)).clear();
+
 			this.value = value;
 			return oldValue;
 		}
@@ -341,7 +347,7 @@ public class IuCacheMap<K, V> implements Map<K, V> {
 	}
 
 	private final Map<K, IuCachedValue<V>> cache = new ConcurrentHashMap<>();
-	private final Duration cacheTimeToLive;
+	private volatile Duration cacheTimeToLive;
 	private CacheKeySet keySet;
 	private CacheValues values;
 	private CacheEntrySet entrySet;
@@ -352,6 +358,28 @@ public class IuCacheMap<K, V> implements Map<K, V> {
 	 * @param cacheTimeToLive maximum time to live for cache entries
 	 */
 	public IuCacheMap(Duration cacheTimeToLive) {
+		setCacheTimeToLive(cacheTimeToLive);
+	}
+
+	/**
+	 * Changes the maximum time to live for cache entries.
+	 *
+	 * <p>
+	 * The time to live is applied when an entry is stored, so this affects only
+	 * entries {@link #put stored} after this call. Entries already in the map keep
+	 * the expiration time they were given, and are unaffected until they are
+	 * replaced. This allows the time to live to be reconfigured without discarding
+	 * cached values.
+	 * </p>
+	 *
+	 * @param cacheTimeToLive maximum time to live for cache entries; must be
+	 *                        positive
+	 */
+	public void setCacheTimeToLive(Duration cacheTimeToLive) {
+		Objects.requireNonNull(cacheTimeToLive, "Missing cache TTL");
+		if (cacheTimeToLive.compareTo(Duration.ZERO) <= 0)
+			throw new IllegalArgumentException("Cache TTL must be positive");
+
 		this.cacheTimeToLive = cacheTimeToLive;
 	}
 
@@ -384,18 +412,67 @@ public class IuCacheMap<K, V> implements Map<K, V> {
 			return ref.get();
 	}
 
+	/**
+	 * {@inheritDoc}
+	 *
+	 * <p>
+	 * The replacement is stored in one atomic step, so the key is never
+	 * momentarily absent, and the value it replaced is then cleared to cancel its
+	 * pending expiration.
+	 * </p>
+	 */
 	@Override
 	public V put(K key, V value) {
-		final var ref = cache.get(key);
-		final V rv;
-		if (ref == null)
-			rv = null;
-		else {
-			rv = ref.get();
-			ref.clear();
-		}
-		cache.put(key, ref(key, value));
+		final var replaced = cache.put(key, ref(key, value));
+		if (replaced == null)
+			return null;
+
+		final var rv = replaced.get();
+
+		// releases the replaced value's expiration; its removal is keyed by identity
+		// so it cannot disturb the replacement just stored
+		replaced.clear();
+
 		return rv;
+	}
+
+	/**
+	 * {@inheritDoc}
+	 *
+	 * <p>
+	 * Unlike the {@link Map#computeIfAbsent(Object, Function) default
+	 * implementation}, which checks and stores in two steps, this implementation is
+	 * atomic: concurrent callers for the same absent key invoke
+	 * {@code mappingFunction} once and all receive the same value. This makes the
+	 * method suitable for creating an entry that is expensive to populate, or that
+	 * concurrent callers must share.
+	 * </p>
+	 *
+	 * <p>
+	 * <strong>Implementation Note:</strong> {@code mappingFunction} is invoked
+	 * while holding a lock that serializes all {@link #computeIfAbsent} calls on
+	 * this map, so it <em>should</em> return quickly and <em>must not</em> access
+	 * this map.
+	 * </p>
+	 */
+	@Override
+	public V computeIfAbsent(K key, Function<? super K, ? extends V> mappingFunction) {
+		Objects.requireNonNull(mappingFunction, "Missing mappingFunction");
+
+		// guards check-then-store; deliberately not the backing map's own per-key
+		// lock, since a cached value that has expired removes itself from the
+		// backing map when read, which would be a recursive update
+		synchronized (cache) {
+			final var existing = get(key);
+			if (existing != null)
+				return existing;
+
+			final var computed = mappingFunction.apply(key);
+			if (computed != null)
+				put(key, computed);
+
+			return computed;
+		}
 	}
 
 	@Override
@@ -410,9 +487,19 @@ public class IuCacheMap<K, V> implements Map<K, V> {
 		}
 	}
 
+	/**
+	 * {@inheritDoc}
+	 *
+	 * <p>
+	 * Equivalent to {@link #put} for each entry, so a value already stored under
+	 * one of these keys is cleared rather than merely dropped from the map. A value
+	 * that is dropped without being cleared keeps its scheduled expiration, which
+	 * removes by key and would evict its replacement when it came due.
+	 * </p>
+	 */
 	@Override
 	public void putAll(Map<? extends K, ? extends V> m) {
-		m.forEach((k, v) -> cache.put(k, ref(k, v)));
+		m.forEach(this::put);
 	}
 
 	@Override
@@ -442,8 +529,26 @@ public class IuCacheMap<K, V> implements Map<K, V> {
 		return entrySet;
 	}
 
+	/**
+	 * Wraps a value for storage under a key.
+	 *
+	 * <p>
+	 * The expiration thunk removes the key only while <em>this</em> value is still
+	 * the one mapped to it. Expiration is scheduled per value and cannot be
+	 * unscheduled without running, so a value that has been replaced still expires
+	 * on its own original schedule; keying the removal by identity as well as by
+	 * key stops that expiration from evicting whatever replaced it.
+	 * </p>
+	 *
+	 * @param key   cache key
+	 * @param value value to wrap
+	 * @return cached value reference
+	 */
 	private IuCachedValue<V> ref(K key, V value) {
-		return new IuCachedValue<>(value, cacheTimeToLive, () -> cache.remove(key));
+		final var self = new AtomicReference<IuCachedValue<V>>();
+		final var ref = new IuCachedValue<V>(value, cacheTimeToLive, () -> cache.remove(key, self.get()));
+		self.set(ref);
+		return ref;
 	}
 
 }

@@ -32,17 +32,27 @@
 package iu.type;
 
 import java.beans.Introspector;
+import java.lang.annotation.Annotation;
 import java.lang.reflect.AnnotatedElement;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
+import java.util.Set;
 import java.util.function.Consumer;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 import edu.iu.IuException;
 import edu.iu.IuObject;
@@ -52,6 +62,7 @@ import edu.iu.type.IuConstructor;
 import edu.iu.type.IuReferenceKind;
 import edu.iu.type.IuType;
 import edu.iu.type.IuTypeReference;
+import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 
 /**
@@ -152,12 +163,28 @@ final class TypeTemplate<D, T> extends DeclaredElementBase<D, Class<T>> implemen
 	// Parameterized
 	private final ParameterizedElement parameterizedElement = new ParameterizedElement();
 
-	// Instance management
-	private final IuVisitor<InstanceReference<T>> instanceReferences = new IuVisitor<>();
+	private static final Logger LOG = Logger.getLogger(TypeTemplate.class.getName());
+	private static final Module TYPE_MODULE = TypeTemplate.class.getModule();
+
+	// Instance management, shared by all parameterizations of a raw type
+	private final IuVisitor<InstanceReference<T>> instanceReferences;
+
+	// Opaque to introspection, shared by all parameterizations of a raw type
+	private final boolean isNative;
 
 	private TypeTemplate(Class<T> annotatedElement, Consumer<TypeTemplate<?, ?>> preInitHook, Type type,
 			TypeTemplate<D, T> erasedType) {
 		super(annotatedElement, preInitHook, type, resolveDeclaringType(annotatedElement));
+
+		// a parameterized type's hierarchy, e.g. Base<String>, refers to a separate
+		// template from the raw Base class; subscriptions belong to the raw type
+		if (erasedType == null) {
+			instanceReferences = new IuVisitor<>();
+			isNative = isNative(annotatedElement);
+		} else {
+			instanceReferences = erasedType.instanceReferences;
+			isNative = erasedType.isNative;
+		}
 
 		if (declaringType == null || isStatic())
 			initializeDeclared(erasedType);
@@ -197,12 +224,48 @@ final class TypeTemplate<D, T> extends DeclaredElementBase<D, Class<T>> implemen
 	}
 
 	private boolean isNative() {
-		final var packageName = annotatedElement.getPackageName();
-		final var targetModule = annotatedElement.getModule();
-		final var typeImplModule = getClass().getModule();
-		return IuObject.isPlatformName(name()) //
-				|| targetModule == typeImplModule //
-				|| !targetModule.isOpen(packageName, typeImplModule);
+		return isNative;
+	}
+
+	/**
+	 * Determines if a raw class is opaque to introspection, i.e., its fields,
+	 * properties, and methods are not resolved.
+	 *
+	 * <p>
+	 * Introspection is for container deployments, which inject and intercept
+	 * non-public members, so a type is introspected only when its package is open
+	 * to this module. {@code opens} is the opt-in: a shared library module
+	 * typically exports its API without opening it, and is a compile-time
+	 * dependency rather than a runtime injection point, so its types are left out.
+	 * Platform types and this module's own types are always opaque.
+	 * </p>
+	 *
+	 * <p>
+	 * A type in a package that is exported but not open is logged at
+	 * {@link Level#FINE}, since a contract module that means to be introspected
+	 * has most likely omitted {@code opens}.
+	 * </p>
+	 *
+	 * @param rawClass raw class
+	 * @return true if opaque
+	 */
+	private static boolean isNative(Class<?> rawClass) {
+		final var packageName = rawClass.getPackageName();
+		final var targetModule = rawClass.getModule();
+		if (IuObject.isPlatformName(rawClass.getName()) //
+				|| targetModule == TYPE_MODULE)
+			return true;
+
+		if (targetModule.isOpen(packageName, TYPE_MODULE))
+			return false;
+
+		if (!rawClass.isPrimitive() //
+				&& !rawClass.isArray() //
+				&& targetModule.isExported(packageName, TYPE_MODULE))
+			LOG.fine(() -> rawClass.getName() + " is opaque to introspection; " + targetModule.getName()
+					+ " exports " + packageName + " but does not open it to " + TYPE_MODULE.getName());
+
+		return true;
 	}
 
 	private void initializeDeclared(TypeTemplate<D, T> erasedType) {
@@ -317,12 +380,19 @@ final class TypeTemplate<D, T> extends DeclaredElementBase<D, Class<T>> implemen
 
 	private Iterable<MethodFacade<? super T, ?>> initializeMethods() {
 		Queue<MethodFacade<? super T, ?>> rv = new ArrayDeque<>();
+		Set<List<Object>> declaredSignatures = new HashSet<>();
+		Map<List<Object>, List<MethodFacade<? super T, ?>>> inheritedBySignature = new HashMap<>();
 
-		if (!isNative()) //
-			for (var method : annotatedElement.getDeclaredMethods()) {
-				if (method.isSynthetic())
-					continue; // skip lambdas
+		if (!isNative()) {
+			final var declaredMethods = annotatedElement.getDeclaredMethods();
+			for (var method : declaredMethods) {
+				if (method.isSynthetic()) {
+					if (method.isBridge() && TypeUtils.isOverrideBridge(method, declaredMethods))
+						declaredSignatures.add(signature(method)); // hides inherited erased signature
+					continue; // skip lambdas and bridges
+				}
 
+				declaredSignatures.add(signature(method));
 				TypeTemplate<?, ?> returnType;
 				if (method.getReturnType() == annotatedElement)
 					returnType = this;
@@ -331,14 +401,110 @@ final class TypeTemplate<D, T> extends DeclaredElementBase<D, Class<T>> implemen
 
 				rv.offer(new MethodFacade<>(method, returnType, this));
 			}
+		}
 
 		for (var superType : hierarchy)
 			superType.template.postInit(() -> {
-				for (var inheritedMethod : superType.template.methods)
-					rv.offer(inheritedMethod);
+				final var superClass = superType.template.erasedClass();
+				for (var inheritedMethod : superType.template.methods) {
+					var method = inheritedMethod.annotatedElement;
+					var mod = method.getModifiers();
+					if (Modifier.isStatic(mod) || Modifier.isPrivate(mod)) {
+						// never overridden; offered once, by the class that declares it, since
+						// each supertype's methods include its own inherited copies. Static and
+						// private interface methods aren't members of implementing classes.
+						if (method.getDeclaringClass() == superClass //
+								&& !superClass.isInterface())
+							rv.offer(inheritedMethod);
+						continue;
+					}
+
+					// drop copies overridden by this type
+					final var signature = signature(method);
+					if (declaredSignatures.contains(signature) //
+							&& TypeUtils.isOverridden(method, annotatedElement))
+						continue;
+
+					// keep one inherited copy, resolved as Java does; supertypes
+					// may complete initialization in any order
+					final var copies = inheritedBySignature.computeIfAbsent(signature, s -> new ArrayList<>());
+					var keep = true;
+					for (final var i = copies.iterator(); i.hasNext();) {
+						final var resolved = i.next();
+						final var resolvedMethod = resolved.annotatedElement;
+						if (method.equals(resolvedMethod))
+							keep = false; // same method, by way of another supertype
+						else if (isDistinct(method, resolvedMethod))
+							continue; // package-private, not overridden: both are members
+						else if (isMoreSpecific(method, resolvedMethod)) {
+							rv.remove(resolved);
+							i.remove();
+						} else
+							keep = false;
+					}
+
+					if (keep) {
+						copies.add(inheritedMethod);
+						rv.offer(inheritedMethod);
+					}
+				}
 			});
 
 		return rv;
+	}
+
+	/**
+	 * Determines if two inherited methods with the same signature are distinct
+	 * members, i.e., declared by classes, neither overriding the other.
+	 *
+	 * <p>
+	 * That is only the case for a package-private method and a method with the
+	 * same signature declared by a subclass in a different package (JLS
+	 * §8.4.8.1).
+	 * </p>
+	 *
+	 * @param a inherited method
+	 * @param b different inherited method with the same signature
+	 * @return true if both are members
+	 */
+	private static boolean isDistinct(Method a, Method b) {
+		final var aClass = a.getDeclaringClass();
+		final var bClass = b.getDeclaringClass();
+		// non-short-circuit, so coverage doesn't depend on the order supertypes
+		// complete initialization
+		return !(aClass.isInterface() | bClass.isInterface() //
+				| TypeUtils.isOverridden(a, bClass) | TypeUtils.isOverridden(b, aClass));
+	}
+
+	/**
+	 * Determines if an inherited method takes precedence over another inherited
+	 * method with the same signature.
+	 *
+	 * <p>
+	 * Follows Java's method resolution: a method declared by a class, abstract or
+	 * not, takes precedence over a method declared by an interface; otherwise a
+	 * method declared by a subtype takes precedence over one declared by its
+	 * supertype. For example, a class that extends a base class implementing
+	 * {@code size()} and implements an interface declaring {@code size()} inherits
+	 * the base class method.
+	 * </p>
+	 *
+	 * @param candidate inherited method
+	 * @param resolved  inherited method with the same signature already resolved
+	 * @return true if {@code candidate} should replace {@code resolved}
+	 */
+	static boolean isMoreSpecific(Method candidate, Method resolved) {
+		final var candidateClass = candidate.getDeclaringClass();
+		final var resolvedClass = resolved.getDeclaringClass();
+		if (candidateClass.isInterface() != resolvedClass.isInterface())
+			return resolvedClass.isInterface();
+		else
+			return candidateClass != resolvedClass //
+					&& resolvedClass.isAssignableFrom(candidateClass);
+	}
+
+	private static List<Object> signature(Method method) {
+		return List.of(method.getName(), List.of(method.getParameterTypes()));
 	}
 
 	private void doSealHierarchy(Iterable<? extends IuType<?, ? super T>> hierarchy) {
@@ -430,29 +596,109 @@ final class TypeTemplate<D, T> extends DeclaredElementBase<D, Class<T>> implemen
 		return () -> instanceReferences.clear(instanceReference);
 	}
 
+	/**
+	 * Gets the {@link InstanceReference} subscribers of this template and of every
+	 * template in its {@link #hierarchy()}.
+	 *
+	 * <p>
+	 * A reference subscribed to a supertype, for example to resolve a
+	 * {@literal @}Resource field declared by an abstract superclass, applies to
+	 * instances of all of its subtypes.
+	 * </p>
+	 *
+	 * @param leastSpecificFirst true to order from {@link Object} to this type, as
+	 *                           in instance construction; false to order from
+	 *                           this type to {@link Object}, as in instance
+	 *                           destruction
+	 * @return subscribers
+	 */
+	@SuppressWarnings({ "unchecked", "rawtypes" })
+	private Iterable<IuVisitor<InstanceReference<T>>> instanceReferences(boolean leastSpecificFirst) {
+		final Deque<IuVisitor<InstanceReference<T>>> instanceReferences = new ArrayDeque<>();
+		instanceReferences.add(this.instanceReferences);
+		for (final var superType : hierarchy()) {
+			final IuVisitor<InstanceReference<T>> superTypeReferences = (IuVisitor) superType.template.instanceReferences;
+			if (leastSpecificFirst)
+				instanceReferences.push(superTypeReferences);
+			else
+				instanceReferences.add(superTypeReferences);
+		}
+		return instanceReferences;
+	}
+
 	@Override
 	public void observe(T instance) {
-		instanceReferences.visit(listener -> {
-			if (listener != null)
-				listener.accept(instance);
-			return null;
-		});
+		for (final var instanceReferences : instanceReferences(true))
+			instanceReferences.visit(listener -> {
+				if (listener != null)
+					listener.accept(instance);
+				return null;
+			});
+	}
+
+	/**
+	 * Gets the lifecycle callback methods of this type, in invocation order.
+	 *
+	 * <p>
+	 * Per Jakarta Annotations and Jakarta Interceptors, callbacks declared by a
+	 * superclass run before those declared by its subclasses, and a callback
+	 * overridden by a subclass is not invoked unless the override is itself
+	 * annotated. Only methods declared by this class and its superclasses are
+	 * lifecycle callbacks; methods declared by interfaces, and static methods, are
+	 * ignored.
+	 * </p>
+	 *
+	 * @param annotationType {@link PostConstruct} or {@link PreDestroy}
+	 * @return lifecycle callback methods, superclass methods first
+	 */
+	List<MethodFacade<? super T, ?>> lifecycleMethods(Class<? extends Annotation> annotationType) {
+		final Deque<Class<?>> classes = new ArrayDeque<>();
+		for (Class<?> c = annotatedElement; c != null; c = c.getSuperclass())
+			classes.push(c);
+
+		final List<MethodFacade<? super T, ?>> lifecycleMethods = new ArrayList<>();
+		for (final var c : classes)
+			for (final var method : methods())
+				if (method.annotatedElement.getDeclaringClass() == c //
+						&& !method.isStatic() //
+						&& method.hasAnnotation(annotationType))
+					lifecycleMethods.add(method);
+		return lifecycleMethods;
+	}
+
+	/**
+	 * Invokes the {@link PostConstruct} methods of an instance, without
+	 * interceptors.
+	 *
+	 * @param instance instance
+	 * @throws Exception from a {@link PostConstruct} method; remaining methods are
+	 *                   not invoked
+	 * @see #lifecycleMethods(Class)
+	 */
+	void postConstruct(Object instance) throws Exception {
+		for (final var method : lifecycleMethods(PostConstruct.class))
+			method.invoke(instance);
 	}
 
 	@Override
 	public void destroy(T instance) {
 		Throwable e = null;
-		for (final var method : annotatedMethods(PreDestroy.class))
-			e = IuException.suppress(e, () -> IuException.checkedInvocation(() -> {
-				method.exec(instance);
+		for (final var method : lifecycleMethods(PreDestroy.class))
+			e = IuException.suppress(e, () -> method.invoke(instance));
+
+		final var interceptorFailure = InterceptorInstances.release(instance);
+		if (interceptorFailure != null)
+			if (e == null)
+				e = interceptorFailure;
+			else
+				e.addSuppressed(interceptorFailure);
+
+		for (final var instanceReferences : instanceReferences(false))
+			e = IuException.suppress(e, () -> instanceReferences.visit(listener -> {
+				if (listener != null)
+					listener.clear(instance);
 				return null;
 			}));
-
-		e = IuException.suppress(e, () -> instanceReferences.visit(listener -> {
-			if (listener != null)
-				listener.clear(instance);
-			return null;
-		}));
 
 		if (e != null)
 			throw IuException.unchecked(e);

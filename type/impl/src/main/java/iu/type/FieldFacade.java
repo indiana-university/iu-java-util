@@ -91,6 +91,21 @@ final class FieldFacade<D, T> extends DeclaredElementBase<D, Field> implements I
 	}
 
 	@Override
+	public T getDirect(Object o) {
+		return get(o);
+	}
+
+	@Override
+	public void setDirect(Object o, T value) {
+		set(o, value);
+	}
+
+	@Override
+	public boolean isWriteOverridden(Class<?> instanceClass) {
+		return false;
+	}
+
+	@Override
 	public boolean serializable() {
 		var mod = annotatedElement.getModifiers();
 		return (mod | Modifier.TRANSIENT) != mod && (mod | Modifier.STATIC) != mod;

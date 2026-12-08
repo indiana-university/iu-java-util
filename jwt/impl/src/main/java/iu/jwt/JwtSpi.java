@@ -31,10 +31,17 @@
  */
 package iu.jwt;
 
+import edu.iu.client.IuJsonProperties;
 import edu.iu.crypt.WebKey;
 import edu.iu.jwt.WebToken;
 import edu.iu.jwt.WebTokenBuilder;
 import iu.jwt.spi.IuJwtSpi;
+import jakarta.json.JsonObject;
+import jakarta.json.bind.Jsonb;
+import jakarta.json.bind.JsonbConfig;
+import jakarta.json.bind.adapter.JsonbAdapter;
+import jakarta.json.bind.serializer.JsonbDeserializer;
+import jakarta.json.bind.serializer.JsonbSerializer;
 
 /**
  * Provides static SPI access to implementation resources.
@@ -48,8 +55,57 @@ public class JwtSpi implements IuJwtSpi {
 	}
 
 	@Override
+	public Jsonb getJsonb() {
+		return TokenJsonb.get();
+	}
+
+	@Override
+	public JsonbConfig getJsonbConfig() {
+		return TokenJsonb.jsonbConfig();
+	}
+
+	@Override
+	public void registerAdapter(JsonbAdapter<?, ?> adapter) {
+		TokenJsonb.registerAdapter(adapter);
+	}
+
+	@Override
+	public void registerSerializer(JsonbSerializer<?> serializer) {
+		TokenJsonb.registerSerializer(serializer);
+	}
+
+	@Override
+	public void registerDeserializer(JsonbDeserializer<?> deserializer) {
+		TokenJsonb.registerDeserializer(deserializer);
+	}
+
+	@Override
 	public WebTokenBuilder getJwtBuilder() {
 		return new JwtBuilder<>();
+	}
+
+	@Override
+	public WebToken of(Object source) {
+		final IuJsonProperties claims;
+		if (source instanceof JsonObject)
+			claims = IuJsonProperties.of((JsonObject) source, TokenJsonb.get());
+		else if (source instanceof String) {
+			claims = TokenJsonb.get().fromJson((String) source, IuJsonProperties.class);
+			// JSON null text reads as null
+			if (claims == null)
+				throw new IllegalArgumentException("expected a JSON object; found null");
+		} else
+			throw new IllegalArgumentException("expected JsonObject or String; found "
+					+ (source == null ? null : source.getClass().getName()));
+
+		try {
+			return new Jwt(claims);
+		} catch (IllegalArgumentException e) {
+			throw e;
+		} catch (RuntimeException e) {
+			// a point in time claim that doesn't convert
+			throw new IllegalArgumentException("Invalid point in time claim", e);
+		}
 	}
 
 	@Override

@@ -48,6 +48,7 @@ import edu.iu.type.IuReferenceKind;
 final class MethodFacade<D, R> extends ExecutableBase<D, R, Method> implements IuMethod<D, R> {
 
 	private final TypeFacade<?, R> returnType;
+	private InterceptorChain interceptors;
 
 	/**
 	 * Facade constructor.
@@ -64,17 +65,22 @@ final class MethodFacade<D, R> extends ExecutableBase<D, R, Method> implements I
 		declaringTypeTemplate.postInit(() -> returnTypeTemplate.postInit(this::seal));
 	}
 
-	// TODO: STARCH-653 restore to exec() and resolve Javadoc error triggered by importing jakarta.interceptors
-	// or create a static dependency helper utility 
-	private boolean hasAroundInvoke() {
-		return (hasAnnotation(jakarta.interceptor.Interceptors.class)
-				|| declaringType().hasAnnotation(jakarta.interceptor.Interceptors.class)
-				|| declaringType().annotatedMethods(jakarta.interceptor.AroundInvoke.class).iterator().hasNext());
+	private synchronized InterceptorChain interceptors() {
+		if (interceptors == null)
+			interceptors = new InterceptorChain(annotatedElement, this, declaringType(), annotatedElement.getDeclaringClass(),
+					false);
+		return interceptors;
 	}
 
 	@Override
 	public String name() {
 		return annotatedElement.getName();
+	}
+
+	@Override
+	public boolean isPublic() {
+		var mod = annotatedElement.getModifiers();
+		return (mod | Modifier.PUBLIC) == mod;
 	}
 
 	@Override
@@ -92,9 +98,6 @@ final class MethodFacade<D, R> extends ExecutableBase<D, R, Method> implements I
 	@Override
 	public R exec(Object... arguments) throws Exception {
 		checkSealed();
-		
-		if (hasAroundInvoke())
-			throw new UnsupportedOperationException("@AroundInvoke not supported in this version");
 
 		Object obj;
 		Object[] args;
@@ -107,7 +110,34 @@ final class MethodFacade<D, R> extends ExecutableBase<D, R, Method> implements I
 			args = Arrays.copyOfRange(arguments, 1, arguments.length);
 		}
 
-		return IuException.checkedInvocation(() -> returnType.autoboxClass().cast(annotatedElement.invoke(obj, args)));
+		final var chain = interceptors();
+		if (chain.isIntercepted())
+			return returnType.autoboxClass().cast(chain.invoke(obj, args,
+					context -> IuException.checkedInvocation(() -> annotatedElement.invoke(obj, context.getParameters()))));
+
+		return invoke(obj, args);
+	}
+
+	/**
+	 * Invokes the method directly, without interceptors.
+	 *
+	 * <p>
+	 * For container invocations that are not business method invocations, e.g.,
+	 * resource injection and lifecycle callbacks, which Jakarta Interceptors does
+	 * not intercept with {@code @AroundInvoke}. As with
+	 * {@link #exec(Object...)}, the method is invoked virtually: an instance whose
+	 * class overrides the method runs the override.
+	 * </p>
+	 *
+	 * @param target    instance to invoke the method on; ignored for a static
+	 *                  method
+	 * @param arguments argument values
+	 * @return return value
+	 * @throws Exception from the method
+	 */
+	R invoke(Object target, Object... arguments) throws Exception {
+		checkSealed();
+		return IuException.checkedInvocation(() -> returnType.autoboxClass().cast(annotatedElement.invoke(target, arguments)));
 	}
 
 }

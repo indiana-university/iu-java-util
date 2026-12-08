@@ -44,6 +44,7 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.math.BigInteger;
@@ -101,6 +102,12 @@ public class WebKeyTest extends IuCryptApiTestCase {
 	public void testNamedParameterSpec() {
 		final var spec = assertInstanceOf(NamedParameterSpec.class, WebKey.algorithmParams("Ed448"));
 		assertEquals("Ed448", spec.getName());
+
+		// the JDK's shared instances, since NamedParameterSpec compares by identity
+		assertSame(NamedParameterSpec.ED25519, WebKey.algorithmParams("Ed25519"));
+		assertSame(NamedParameterSpec.ED448, WebKey.algorithmParams("Ed448"));
+		assertSame(NamedParameterSpec.X25519, WebKey.algorithmParams("X25519"));
+		assertSame(NamedParameterSpec.X448, WebKey.algorithmParams("X448"));
 	}
 
 	@Test
@@ -774,14 +781,14 @@ public class WebKeyTest extends IuCryptApiTestCase {
 	}
 
 	@Test
-	public void testReadJwksUri() {
+	public void testReadJwksUri() throws IOException {
 		final var jwks = mock(URI.class);
 		WebKey.readJwks(jwks);
 		verify(Init.SPI).readJwks(jwks);
 	}
 
 	@Test
-	public void testReadJwksInputStream() {
+	public void testReadJwksInputStream() throws IOException {
 		final var jwks = mock(InputStream.class);
 		WebKey.readJwks(jwks);
 		verify(Init.SPI).readJwks(jwks);

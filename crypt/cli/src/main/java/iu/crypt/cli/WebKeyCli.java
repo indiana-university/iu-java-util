@@ -43,7 +43,6 @@ import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.Base64;
 import java.util.HexFormat;
-import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Queue;
@@ -56,15 +55,16 @@ import edu.iu.IuObject;
 import edu.iu.IuProcess;
 import edu.iu.IuRuntimeEnvironment;
 import edu.iu.IuText;
-import edu.iu.client.IuJson;
+import edu.iu.client.IuJsonProperties;
+import edu.iu.crypt.Init;
 import edu.iu.crypt.PemEncoded;
 import edu.iu.crypt.WebKey;
 import edu.iu.crypt.WebKey.Algorithm;
 import edu.iu.crypt.X500Utils;
 import edu.iu.crypt.X509CertificateAuthority;
-import iu.crypt.CryptJsonAdapters;
-import jakarta.json.JsonValue;
-import jakarta.json.stream.JsonGenerator;
+import jakarta.json.bind.Jsonb;
+import jakarta.json.bind.JsonbBuilder;
+import jakarta.json.bind.JsonbConfig;
 
 /**
  * CLI tool for generating and manipulating {@link WebKey}s.
@@ -121,6 +121,12 @@ public class WebKeyCli {
 		usage.append(System.lineSeparator()).append(System.lineSeparator());
 		USAGE = usage.toString();
 	}
+
+	/**
+	 * Reads and writes keys and CAs as web crypto JSON, formatted for reading.
+	 */
+	static final Jsonb JSONB = JsonbBuilder.newBuilder("iu.client.jsonb.IuJsonbProvider")
+			.withConfig(Init.<JsonbConfig> jsonbConfig().withFormatting(true)).build();
 
 	private static final HexFormat HEX = HexFormat.of();
 	private static final HexFormat HEX_UPPER = HEX.withUpperCase();
@@ -495,13 +501,28 @@ public class WebKeyCli {
 		final var keyType = jwk.getType();
 		final var privateKey = Objects.requireNonNull(jwk.getPrivateKey(), "Missing private key");
 		final var privateKeyFile = IuProcess.temp(PemEncoded::print, privateKey);
-		final var pemCert = IuProcess.exec( //
-				"openssl", "req", "-x509", "-key", privateKeyFile.toString(), "-days", Integer.toString(days()), //
-				"-subj", subjectOrg() + "/CN=" + jwk.getKeyId().replaceAll("([+=/])", "\\\\$1"), //
-				"-addext", "basicConstraints=CA:false", //
-				"-addext", "keyUsage=" + X500Utils.keyUsage(jwk) //
-		);
-
+		final var cn = jwk.getKeyId().replaceAll("([+=/])", "\\\\$1");
+		
+		final Queue<String> cmd = new ArrayDeque<>();
+		cmd.offer("openssl");
+		cmd.offer("req");
+		cmd.offer("-x509");
+		cmd.offer("-key");
+		cmd.offer(privateKeyFile.toString());
+		cmd.offer("-days");
+		cmd.offer(Integer.toString(days()));
+		cmd.offer("-subj");
+		cmd.offer(subjectOrg() + "/CN=" + cn);
+		cmd.offer("-addext");
+		cmd.offer("basicConstraints=CA:false");
+		if (cn.matches("[\\w\\.\\-\\*]+")) {
+			cmd.offer("-addext");
+			cmd.offer("subjectAltName=DNS:" + cn);
+		}
+		cmd.offer("-addext");
+		cmd.offer("keyUsage=" + X500Utils.keyUsage(jwk));
+		final var pemCert = IuProcess.exec(cmd.toArray(String[]::new));
+		
 		IuProcess.deleteTempFiles();
 
 		return WebKey.builder(keyType) //
@@ -581,6 +602,7 @@ public class WebKeyCli {
 				default_ca = a
 
 				[ a ]
+				default_md = sha256
 				private_key = ${private_key}
 				certificate = ${certificate}
 				database = ${database}
@@ -614,12 +636,25 @@ public class WebKeyCli {
 	 */
 	static void req(PrintStream out, WebKey jwk) {
 		final var privateKeyFile = IuProcess.temp(PemEncoded::print, jwk.getPrivateKey());
-		final var csr = IuProcess.exec( //
-				"openssl", "req", "-new", "-key", privateKeyFile.toString(), //
-				"-subj", subjectOrg() + "/CN=" + jwk.getKeyId().replaceAll("([+=/])", "\\\\$1"), //
-				"-addext", "basicConstraints=CA:false", //
-				"-addext", "keyUsage=" + X500Utils.keyUsage(jwk) //
-		);
+		final var cn = jwk.getKeyId().replaceAll("([+=/])", "\\\\$1");
+		
+		final Queue<String> cmd = new ArrayDeque<>();
+		cmd.offer("openssl");
+		cmd.offer("req");
+		cmd.offer("-new");
+		cmd.offer("-key");
+		cmd.offer(privateKeyFile.toString());
+		cmd.offer("-subj");
+		cmd.offer(subjectOrg() + "/CN=" + cn);
+		cmd.offer("-addext");
+		cmd.offer("basicConstraints=CA:false");
+		if (cn.matches("[\\w\\.\\-\\*]+")) {
+			cmd.offer("-addext");
+			cmd.offer("subjectAltName=DNS:" + cn);
+		}
+		cmd.offer("-addext");
+		cmd.offer("keyUsage=" + X500Utils.keyUsage(jwk));
+		final var csr = IuProcess.exec(cmd.toArray(String[]::new));
 
 		IuProcess.deleteTempFiles();
 
@@ -799,18 +834,22 @@ public class WebKeyCli {
 			else {
 				WebKey inputKey = null;
 				X509CertificateAuthority inputCa = null;
-				final var json = IuJson.parse(IuProcess.read()).asJsonObject();
-				if (json.containsKey("kty"))
-					inputKey = CryptJsonAdapters.WEBKEY.fromJson(json);
+				final var input = IuProcess.read();
+				if (JSONB.fromJson(input, IuJsonProperties.class).containsKey("kty"))
+					inputKey = JSONB.fromJson(input, WebKey.class);
 				else
-					inputCa = CryptJsonAdapters.CA.fromJson(json);
+					inputCa = JSONB.fromJson(input, X509CertificateAuthority.class);
 
 				if (cmd.equals("ca")) {
 					ca = ca(inputKey);
 				} else if (cmd.equals("export")) {
 					if (inputKey != null)
 						export(System.out, inputKey);
-					else
+					else if (arg.length == 1) {
+						export(System.out, inputCa.getJwk().wellKnown());
+						for (final var crl : inputCa.getCrl())
+							PemEncoded.print(System.out, crl);
+					} else
 						export(System.out, inputCa, parseSerial(arg[1]));
 					return;
 				} else if (cmd.equals("print")) {
@@ -863,15 +902,10 @@ public class WebKeyCli {
 					throw new IllegalArgumentException("invalid command " + cmd);
 			}
 
-			final JsonValue json;
 			if (key != null)
-				json = CryptJsonAdapters.WEBKEY.toJson(key);
+				System.out.println(JSONB.toJson(key, WebKey.class));
 			else
-				json = CryptJsonAdapters.CA.toJson(ca);
-
-			IuJson.PROVIDER.createWriterFactory(Map.of(JsonGenerator.PRETTY_PRINTING, true)).createWriter(System.out)
-					.write(json);
-			System.out.println();
+				System.out.println(JSONB.toJson(ca, X509CertificateAuthority.class));
 
 		} catch (RuntimeException |
 

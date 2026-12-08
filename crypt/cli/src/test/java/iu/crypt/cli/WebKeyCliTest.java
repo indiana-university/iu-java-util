@@ -44,7 +44,10 @@ import java.io.PrintStream;
 import java.math.BigInteger;
 import java.nio.file.Files;
 import java.security.interfaces.RSAPrivateKey;
+import java.security.cert.X509CRL;
+import java.security.cert.X509Certificate;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.logging.Level;
 
@@ -53,14 +56,13 @@ import org.junit.jupiter.api.extension.ExtendWith;
 
 import edu.iu.IdGenerator;
 import edu.iu.IuProcess;
-import edu.iu.client.IuJson;
 import edu.iu.crypt.PemEncoded;
 import edu.iu.crypt.WebKey;
 import edu.iu.crypt.WebKey.Algorithm;
+import edu.iu.crypt.X509CertificateAuthority;
 import edu.iu.crypt.X500Utils;
 import edu.iu.test.CliTestSupport;
 import edu.iu.test.IuTestLogger;
-import iu.crypt.CryptJsonAdapters;
 
 @SuppressWarnings("javadoc")
 @ExtendWith(CliTestSupport.class)
@@ -258,6 +260,35 @@ public class WebKeyCliTest {
 	}
 
 	@Test
+	void testExportCaCert() {
+		IuTestLogger.allow(IuProcess.class.getName(), Level.FINE);
+		final var kid = IdGenerator.generateId();
+		final var jwk = WebKey.builder(WebKey.Type.EC_P256).keyId(kid).ephemeral().build();
+		IuTestLogger.expect(WebKeyCli.class.getName(), Level.FINE, "OpenSSL CA config.*");
+		final var ca = WebKeyCli.ca(jwk);
+		final var certJwk = ca.getJwk();
+		final var cert = certJwk.getCertificateChain()[0];
+		assertEquals("CN=" + kid, cert.getSubjectX500Principal().getName());
+		assertEquals(0, cert.getBasicConstraints());
+		assertArrayEquals(new boolean[] { false, false, false, false, false, true, true, false, false },
+				cert.getKeyUsage());
+
+		final var database = ca.getDatabase();
+		assertEquals(0, database.length);
+		assertFalse(ca.getCertificates().iterator().hasNext());
+		assertNull(ca.getCrl().iterator().next().getRevokedCertificates());
+
+		CliTestSupport.input(WebKeyCli.JSONB.toJson(ca, X509CertificateAuthority.class));
+		assertDoesNotThrow(() -> WebKeyCli.main(new String[] { "export" }));
+		assertEquals("", CliTestSupport.ERR.toString());
+
+		final var pem = PemEncoded.parse(CliTestSupport.OUT.toString());
+		final var pemCert = pem.next();
+		assertEquals(PemEncoded.KeyType.CERTIFICATE, pemCert.getKeyType());
+		assertEquals(cert, pemCert.asCertificate());
+	}
+
+	@Test
 	void testPrintHS256() {
 		CliTestSupport.input(WebKey.builder(Algorithm.HS256).ephemeral().build().toString());
 		assertDoesNotThrow(() -> WebKeyCli.main(new String[] { "print" }));
@@ -282,6 +313,35 @@ public class WebKeyCliTest {
 	}
 
 	@Test
+	void testSelfWithCommonNameThatIsNotDnsName() throws Exception {
+		IuTestLogger.allow(IuProcess.class.getName(), Level.FINE);
+		final var kid = "service/account+role=writer";
+		final var jwk = WebKey.builder(WebKey.Type.ED25519).keyId(kid).ephemeral().build();
+
+		final var cert = WebKeyCli.self(jwk).getCertificateChain()[0];
+
+		assertEquals(kid, X500Utils.getCommonName(cert.getSubjectX500Principal()));
+		assertNull(cert.getSubjectAlternativeNames());
+	}
+
+	@Test
+	void testRequestWithCommonNameThatIsNotDnsName() {
+		IuTestLogger.allow(IuProcess.class.getName(), Level.FINE);
+		final var kid = "service/account+role=writer";
+		final var jwk = WebKey.builder(WebKey.Type.ED25519).keyId(kid).ephemeral().build();
+		final var request = new ByteArrayOutputStream();
+		WebKeyCli.req(new PrintStream(request), jwk);
+		final var requestFile = IuProcess.temp(PrintStream::print, request.toString());
+
+		try {
+			final var requestText = IuProcess.exec("openssl", "req", "-in", requestFile.toString(), "-noout", "-text");
+			assertFalse(requestText.contains("X509v3 Subject Alternative Name"));
+		} finally {
+			IuProcess.deleteTempFiles();
+		}
+	}
+
+	@Test
 	void testNewCA() {
 		IuTestLogger.allow(IuProcess.class.getName(), Level.FINE);
 		final var kid = IdGenerator.generateId();
@@ -289,7 +349,7 @@ public class WebKeyCliTest {
 		CliTestSupport.input(jwk.toString());
 		IuTestLogger.expect(WebKeyCli.class.getName(), Level.FINE, "OpenSSL CA config.*");
 		WebKeyCli.main(new String[] { "ca" });
-		final var ca = CryptJsonAdapters.CA.fromJson(IuJson.parse(CliTestSupport.OUT.toString()));
+		final var ca = WebKeyCli.JSONB.fromJson(CliTestSupport.OUT.toString(), X509CertificateAuthority.class);
 		final var certJwk = ca.getJwk();
 		final var cert = certJwk.getCertificateChain()[0];
 		assertEquals("CN=" + kid, cert.getSubjectX500Principal().getName());
@@ -312,7 +372,7 @@ public class WebKeyCliTest {
 		final var ca = WebKeyCli.ca(jwk);
 		final var cert = ca.getJwk().getCertificateChain()[0];
 		final var crl = ca.getCrl().iterator().next();
-		CliTestSupport.input(CryptJsonAdapters.CA.toJson(ca).toString());
+		CliTestSupport.input(WebKeyCli.JSONB.toJson(ca, X509CertificateAuthority.class));
 		assertDoesNotThrow(() -> WebKeyCli.main(new String[] { "print" }));
 		assertEquals(
 				"X.509 Certificate Authority" + System.lineSeparator() + System.lineSeparator() + "JWK Private Key"
@@ -326,6 +386,37 @@ public class WebKeyCliTest {
 						+ kid + System.lineSeparator() + "Update Due: " + crl.getNextUpdate() + System.lineSeparator()
 						+ "** no certificates revoked **" + System.lineSeparator() + System.lineSeparator(),
 				CliTestSupport.OUT.toString());
+	}
+
+	@Test
+	void testPrintCAWithoutDatabaseOrIssuedCertificates() {
+		final var jwk = WebKey.builder(WebKey.Type.ED25519).ephemeral().build();
+		final var ca = new X509CertificateAuthority() {
+			@Override
+			public WebKey getJwk() {
+				return jwk;
+			}
+
+			@Override
+			public byte[] getDatabase() {
+				return null;
+			}
+
+			@Override
+			public Iterable<X509Certificate> getCertificates() {
+				return null;
+			}
+
+			@Override
+			public Iterable<X509CRL> getCrl() {
+				return List.of();
+			}
+		};
+
+		final var output = new ByteArrayOutputStream();
+		WebKeyCli.print(new PrintStream(output), ca);
+		assertFalse(output.toString().contains("Database:"));
+		assertFalse(output.toString().contains("Issued Certificates:"));
 	}
 
 	@Test
@@ -353,16 +444,16 @@ public class WebKeyCliTest {
 
 		final var csr = IuProcess.createTempFile();
 		Files.write(csr, req);
-		CliTestSupport.input(CryptJsonAdapters.CA.toJson(ca).toString());
+		CliTestSupport.input(WebKeyCli.JSONB.toJson(ca, X509CertificateAuthority.class));
 		WebKeyCli.main(new String[] { "sign", csr.toString() });
-		final var caWith1Cert = CryptJsonAdapters.CA.fromJson(IuJson.parse(CliTestSupport.OUT.toString()));
+		final var caWith1Cert = WebKeyCli.JSONB.fromJson(CliTestSupport.OUT.toString(), X509CertificateAuthority.class);
 		CliTestSupport.OUT.reset();
 
 		final var csr2 = IuProcess.createTempFile();
 		Files.write(csr2, req2);
-		CliTestSupport.input(CryptJsonAdapters.CA.toJson(caWith1Cert).toString());
+		CliTestSupport.input(WebKeyCli.JSONB.toJson(caWith1Cert, X509CertificateAuthority.class));
 		WebKeyCli.main(new String[] { "sign", csr2.toString() });
-		final var caWithCert = CryptJsonAdapters.CA.fromJson(IuJson.parse(CliTestSupport.OUT.toString()));
+		final var caWithCert = WebKeyCli.JSONB.fromJson(CliTestSupport.OUT.toString(), X509CertificateAuthority.class);
 		CliTestSupport.OUT.reset();
 
 		final var newCert = caWithCert.getCertificates().iterator().next();
@@ -374,7 +465,7 @@ public class WebKeyCliTest {
 		}
 		CliTestSupport.input(eejwk.toString());
 		WebKeyCli.main(new String[] { "cert", certFile.toString() });
-		final var eeWithCert = CryptJsonAdapters.WEBKEY.fromJson(IuJson.parse(CliTestSupport.OUT.toString()));
+		final var eeWithCert = WebKey.parse(CliTestSupport.OUT.toString());
 		CliTestSupport.OUT.reset();
 
 		assertEquals(newCert, eeWithCert.getCertificateChain()[0]);
@@ -383,7 +474,7 @@ public class WebKeyCliTest {
 		final var certIter = caWithCert.getCertificates().iterator();
 		certIter.next();
 		final var newCert2 = certIter.next();
-		CliTestSupport.input(CryptJsonAdapters.CA.toJson(caWithCert).toString());
+		CliTestSupport.input(WebKeyCli.JSONB.toJson(caWithCert, X509CertificateAuthority.class));
 		WebKeyCli.main(new String[] { "export", WebKeyCli.formatSerialOSSL(newCert2.getSerialNumber()) });
 		final var exportPem = PemEncoded.parse(CliTestSupport.OUT.toString());
 		CliTestSupport.OUT.reset();
@@ -391,9 +482,9 @@ public class WebKeyCliTest {
 		assertEquals(newCert2, exportPem.next().asCertificate());
 		assertEquals(caCert, exportPem.next().asCertificate());
 
-		CliTestSupport.input(CryptJsonAdapters.CA.toJson(caWithCert).toString());
+		CliTestSupport.input(WebKeyCli.JSONB.toJson(caWithCert, X509CertificateAuthority.class));
 		WebKeyCli.main(new String[] { "revoke", WebKeyCli.formatSerial(newCert.getSerialNumber()) });
-		final var caWithRevokedCert = CryptJsonAdapters.CA.fromJson(IuJson.parse(CliTestSupport.OUT.toString()));
+		final var caWithRevokedCert = WebKeyCli.JSONB.fromJson(CliTestSupport.OUT.toString(), X509CertificateAuthority.class);
 		CliTestSupport.OUT.reset();
 
 		assertEquals(eekid2, X500Utils
@@ -449,9 +540,9 @@ public class WebKeyCliTest {
 		final var jwk = WebKey.builder(WebKey.Type.ED448).keyId(kid).ephemeral().build();
 		final var ca = WebKeyCli.ca(jwk);
 		final var crl = ca.getCrl().iterator().next();
-		CliTestSupport.input(CryptJsonAdapters.CA.toJson(ca).toString());
+		CliTestSupport.input(WebKeyCli.JSONB.toJson(ca, X509CertificateAuthority.class));
 		assertDoesNotThrow(() -> WebKeyCli.main(new String[] { "public" }));
-		final var outCa = CryptJsonAdapters.CA.fromJson(IuJson.parse(CliTestSupport.OUT.toString()));
+		final var outCa = WebKeyCli.JSONB.fromJson(CliTestSupport.OUT.toString(), X509CertificateAuthority.class);
 		assertEquals(ca.getJwk().wellKnown(), outCa.getJwk());
 		assertNull(outCa.getDatabase());
 		assertNull(outCa.getCertificates());

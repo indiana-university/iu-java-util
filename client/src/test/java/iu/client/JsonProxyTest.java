@@ -37,6 +37,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.lang.reflect.Proxy;
@@ -45,6 +46,7 @@ import org.junit.jupiter.api.Test;
 
 import edu.iu.client.IuJson;
 import edu.iu.client.IuJsonAdapter;
+import edu.iu.client.IuJsonPropertyNameFormat;
 
 @SuppressWarnings({ "javadoc" })
 public class JsonProxyTest {
@@ -76,6 +78,71 @@ public class JsonProxyTest {
 		boolean equals(String foo, String bar);
 	}
 
+	interface PrimitiveDefaults {
+		default int getCount() {
+			return 42;
+		}
+
+		int getPlain();
+	}
+
+	interface TransientDefault {
+		@jakarta.json.bind.annotation.JsonbTransient
+		default int getHidden() {
+			return 42;
+		}
+	}
+
+	@Test
+	public void testPrimitiveNullUsesDefaultMethod() {
+		final var nulls = IuJson.wrap(IuJson.object().addNull("count").addNull("plain").build(),
+				PrimitiveDefaults.class);
+		assertEquals(42, nulls.getCount());
+		assertEquals(0, nulls.getPlain());
+		assertEquals(42, IuJson.wrap(IuJson.object().build(), PrimitiveDefaults.class).getCount());
+		assertEquals(7, IuJson.wrap(IuJson.object().add("count", 7).build(), PrimitiveDefaults.class).getCount());
+	}
+
+	@Test
+	public void testHasValue() {
+		final var data = IuJson.wrap(IuJson.object().add("count", 7).addNull("plain").build(), PrimitiveDefaults.class);
+		assertTrue(IuJson.hasValue(data, "count"));
+		assertFalse(IuJson.hasValue(data, "plain"));
+		assertFalse(IuJson.hasValue(data, "missing"));
+		assertFalse(IuJson.hasValue(null, "count"));
+		assertFalse(IuJson.hasValue(new Object(), "count"));
+		final var foreign = Proxy.newProxyInstance(PrimitiveDefaults.class.getClassLoader(),
+				new Class<?>[] { PrimitiveDefaults.class }, (proxy, method, args) -> null);
+		assertFalse(IuJson.hasValue(foreign, "count"));
+
+		// reading a getter first doesn't change the answer
+		final var nulls = IuJson.wrap(IuJson.object().addNull("count").addNull("plain").build(),
+				PrimitiveDefaults.class);
+		assertEquals(42, nulls.getCount());
+		assertEquals(0, nulls.getPlain());
+		assertFalse(IuJson.hasValue(nulls, "count"));
+		assertFalse(IuJson.hasValue(nulls, "plain"));
+		assertEquals(7, data.getCount());
+		assertTrue(IuJson.hasValue(data, "count"));
+
+		// by the JSON name a getter reads, not its Java property name
+		final var snake = IuJson.wrap(IuJson.object().add("lower_snake_foo", "a").build(), JsonBackedInterface.class,
+				IuJsonPropertyNameFormat.LOWER_CASE_WITH_UNDERSCORES, IuJsonAdapter::of);
+		assertEquals("a", snake.getLowerSnakeFoo());
+		assertTrue(IuJson.hasValue(snake, "lower_snake_foo"));
+		assertFalse(IuJson.hasValue(snake, "lowerSnakeFoo"));
+
+		// a transient getter reads as absent, whatever the JSON holds
+		final var hidden = IuJson.wrap(IuJson.object().add("hidden", 7).build(), TransientDefault.class);
+		assertEquals(42, hidden.getHidden());
+		assertTrue(IuJson.hasValue(hidden, "hidden"));
+
+		assertTrue(IuJson.isWrapped(data));
+		assertFalse(IuJson.isWrapped(null));
+		assertFalse(IuJson.isWrapped(new Object()));
+		assertFalse(IuJson.isWrapped(foreign));
+	}
+
 	interface JsonBackedInterfaceReference {
 		JsonBackedInterface getData();
 	}
@@ -88,6 +155,7 @@ public class JsonProxyTest {
 		final var data2 = IuJson.wrap(IuJson.object().add("foo", "baz").build(), JsonBackedInterface.class);
 		final var data3 = IuJson.wrap(IuJson.object().add("foo", "baz").build(), JsonBackedInterface.class);
 		assertEquals("bar", data.getFoo());
+		// renders the wrapped document, values included: downstream code publishes it
 		assertEquals(foobar.toString(), IuJson.parse(data.toString()).toString());
 		assertEquals(foobar.hashCode(), data.hashCode());
 		assertNotEquals(data, data2);
@@ -111,12 +179,50 @@ public class JsonProxyTest {
 						return IuJsonAdapter.of(t);
 				}).getData());
 
-		final var data4 = IuJson.wrap(IuJson.object().add("lower_snake_foo", "little snek").build(),
-				JsonBackedInterface.class);
+		final var snake = IuJson.object().add("lower_snake_foo", "little snek").add("UPPER_SNAKE_FOO", "BIG SNEK")
+				.build();
+		final var identity = IuJson.wrap(snake, JsonBackedInterface.class);
+		assertNull(identity.getLowerSnakeFoo());
+		assertNull(identity.getUpperSnakeFoo());
+		final var data4 = IuJson.wrap(snake, JsonBackedInterface.class,
+				IuJsonPropertyNameFormat.LOWER_CASE_WITH_UNDERSCORES, IuJsonAdapter::of);
 		assertEquals("little snek", data4.getLowerSnakeFoo());
-		final var data5 = IuJson.wrap(IuJson.object().add("UPPER_SNAKE_FOO", "BIG SNEK").build(),
-				JsonBackedInterface.class);
+		assertNull(data4.getUpperSnakeFoo());
+		final var data5 = IuJson.wrap(snake, JsonBackedInterface.class,
+				IuJsonPropertyNameFormat.UPPER_CASE_WITH_UNDERSCORES, IuJsonAdapter::of);
 		assertEquals("BIG SNEK", data5.getUpperSnakeFoo());
+		assertNull(data5.getLowerSnakeFoo());
+	}
+
+	interface Acronyms {
+		String getURL();
+
+		boolean isOK();
+	}
+
+	@Test
+	public void testNamesPropertiesAsIntrospectorDoes() {
+		final var data = IuJson.wrap(IuJson.object().add("URL", "u").add("OK", true).build(), Acronyms.class);
+		assertEquals("u", data.getURL());
+		assertTrue(data.isOK());
+	}
+
+	interface GenericBase<T> {
+		T getValue();
+
+		java.util.List<T> getValues();
+	}
+
+	interface IntegerBacked extends GenericBase<Integer> {
+	}
+
+	@Test
+	public void testResolvesTypeVariablesOfSuperInterface() {
+		final var data = IuJson.wrap(
+				IuJson.object().add("value", 1).add("values", IuJson.array().add(2).add(3)).build(),
+				IntegerBacked.class);
+		assertEquals(1, data.getValue());
+		assertEquals(java.util.List.of(2, 3), data.getValues());
 	}
 
 	@Test

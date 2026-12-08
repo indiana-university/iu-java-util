@@ -31,11 +31,13 @@
  */
 package iu.crypt.spi;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
 import java.security.cert.X509Certificate;
 
+import edu.iu.crypt.Init;
 import edu.iu.crypt.PemEncoded;
 import edu.iu.crypt.WebCryptoHeader;
 import edu.iu.crypt.WebEncryption;
@@ -87,16 +89,18 @@ public interface IuCryptSpi {
 	 * 
 	 * @param jwks {@link WebKey} set {@link URI}
 	 * @return {@link Iterable} of {@link WebKey}
+	 * @throws IOException if an error occurs reading the URI
 	 */
-	Iterable<? extends WebKey> readJwks(URI jwks);
+	Iterable<? extends WebKey> readJwks(URI jwks) throws IOException;
 
 	/**
 	 * Implements {@link WebKey#readJwks(InputStream)}
 	 * 
 	 * @param jwks {@link InputStream}
 	 * @return {@link Iterable} of {@link WebKey}
+	 * @throws IOException if an error occurs reading the stream
 	 */
-	Iterable<? extends WebKey> readJwks(InputStream jwks);
+	Iterable<? extends WebKey> readJwks(InputStream jwks) throws IOException;
 
 	/**
 	 * Implements {@link WebKey#asJwks(Iterable)}
@@ -155,5 +159,13 @@ public interface IuCryptSpi {
 	 * @return {@link WebCryptoHeader}
 	 */
 	WebCryptoHeader getProtectedHeader(String serialized);
+
+	/**
+	 * Implements {@link Init#jsonbConfig()}
+	 * 
+	 * @param <T> JsonbConfig
+	 * @return JsonbConfig instance
+	 */
+	<T> T jsonbConfig();
 
 }

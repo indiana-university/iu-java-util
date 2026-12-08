@@ -51,14 +51,17 @@ import javax.crypto.spec.SecretKeySpec;
 import org.junit.jupiter.api.Test;
 
 import edu.iu.IdGenerator;
+import edu.iu.IuIterable;
 import edu.iu.IuText;
 import edu.iu.client.IuJson;
+import edu.iu.crypt.WebCryptoHeader;
 import edu.iu.crypt.WebCryptoHeader.Param;
 import edu.iu.crypt.WebEncryption;
 import edu.iu.crypt.WebEncryption.Encryption;
 import edu.iu.crypt.WebKey;
 import edu.iu.crypt.WebKey.Algorithm;
 import edu.iu.test.IuTestLogger;
+import jakarta.json.bind.JsonbException;
 
 @SuppressWarnings("javadoc")
 public class JweTest {
@@ -70,7 +73,7 @@ public class JweTest {
 		}
 
 		private Jose build() {
-			return new Jose(toJson());
+			return new Jose(values());
 		}
 	}
 
@@ -85,7 +88,7 @@ public class JweTest {
 
 		final var alg = Algorithm.RSA_OAEP;
 		final var enc = Encryption.A256GCM;
-		final var jose = new Builder(alg, enc).algorithm(alg).build().toJson(a -> true);
+		final var jose = new Builder(alg, enc).algorithm(alg).build().values(a -> true).toJsonObject();
 		final var protectedHeader = IuText.base64Url(IuText.utf8(jose.toString()));
 		assertEquals("eyJhbGciOiJSU0EtT0FFUCIsImVuYyI6IkEyNTZHQ00ifQ", protectedHeader, jose::toString);
 
@@ -223,7 +226,7 @@ public class JweTest {
 
 		final var alg = Algorithm.A128KW;
 		final var enc = Encryption.AES_128_CBC_HMAC_SHA_256;
-		final var jose = new Builder(alg, enc).build().toJson(a -> true);
+		final var jose = new Builder(alg, enc).build().values(a -> true).toJsonObject();
 		final var protectedHeader = IuText.base64Url(IuText.utf8(jose.toString()));
 		assertEquals("eyJhbGciOiJBMTI4S1ciLCJlbmMiOiJBMTI4Q0JDLUhTMjU2In0", protectedHeader, jose::toString);
 
@@ -301,15 +304,141 @@ public class JweTest {
 	}
 
 	@Test
+	public void testRFC7516_A_3_Serialized() {
+		final var key = WebKey.parse("{\"kty\":\"oct\",\"k\":\"GawgguFyGrWKav7AX4VKUg\"}");
+		final var compact = "eyJhbGciOiJBMTI4S1ciLCJlbmMiOiJBMTI4Q0JDLUhTMjU2In0." //
+				+ "6KB707dM9YTIgHtLvtgWQ8mKwboJW3of9locizkDTHzBC2IlrT1oOQ." //
+				+ "AxY8DCtDaGlsbGljb3RoZQ." //
+				+ "KDlTtXchhZTGufMYmOYGS4HffxPSUrfmqCHXaI9wOGY." //
+				+ "U0m_YmjN04DJvceFICbCVQ";
+
+		IuTestLogger.allow("iu.crypt.Jwe", Level.FINE);
+		final var fromCompact = WebEncryption.parse(compact);
+		assertEquals("Live long and prosper.", fromCompact.decryptText(key));
+		assertEquals(compact, fromCompact.compact());
+
+		// RFC-7516 7.2.2 flattened: "protected" is the encoded header, as received
+		final var flattened = IuJson.object() //
+				.add("protected", "eyJhbGciOiJBMTI4S1ciLCJlbmMiOiJBMTI4Q0JDLUhTMjU2In0") //
+				.add("encrypted_key", "6KB707dM9YTIgHtLvtgWQ8mKwboJW3of9locizkDTHzBC2IlrT1oOQ") //
+				.add("iv", "AxY8DCtDaGlsbGljb3RoZQ") //
+				.add("ciphertext", "KDlTtXchhZTGufMYmOYGS4HffxPSUrfmqCHXaI9wOGY") //
+				.add("tag", "U0m_YmjN04DJvceFICbCVQ") //
+				.build();
+		assertEquals(flattened, IuJson.parse(fromCompact.toString()));
+
+		final var fromJson = WebEncryption.parse(flattened.toString());
+		assertEquals("Live long and prosper.", fromJson.decryptText(key));
+		assertEquals(Algorithm.A128KW, WebCryptoHeader.getProtectedHeader(flattened.toString()).getAlgorithm());
+	}
+
+	@Test
+	public void testCompactHeaderIsBase64Url() {
+		// in ASCII JSON text, only a third byte of '>', '?', or '~' encodes as '-'
+		// or '_'; three in a row guarantee one
+		final var key = WebKey.ephemeral(Encryption.A128GCM);
+		final var compact = WebEncryption.builder(Encryption.A128GCM).compact().addRecipient(Algorithm.DIRECT)
+				.keyId("???").key(key).encrypt("foo").compact();
+		assertTrue(compact.substring(0, compact.indexOf('.')).matches(".*[-_].*"), compact);
+
+		IuTestLogger.allow("iu.crypt.Jwe", Level.FINE);
+		assertEquals("foo", WebEncryption.parse(compact).decryptText(key));
+		assertEquals(Algorithm.DIRECT, WebCryptoHeader.getProtectedHeader(compact).getAlgorithm());
+	}
+
+	@Test
+	public void testProtectedParameterRequired() {
+		final var key = WebKey.ephemeral(Encryption.A128GCM);
+		assertEquals("Protected parameters [kid] are required [alg, enc, zip]",
+				assertThrows(IllegalArgumentException.class,
+						() -> WebEncryption.builder(Encryption.A128GCM).compact().protect(Param.KEY_ID)
+								.addRecipient(Algorithm.DIRECT).key(key).encrypt("foo"))
+						.getMessage());
+		// each recipient has one, but they differ, so it isn't shared
+		assertEquals("header missing protected parameter kid",
+				assertThrows(IllegalArgumentException.class,
+						() -> WebEncryption.builder(Encryption.A128GCM).protect(Param.KEY_ID)
+								.addRecipient(Algorithm.DIRECT).keyId("a").key(key).then()
+								.addRecipient(Algorithm.DIRECT).keyId("b").key(key).encrypt("foo"))
+						.getMessage());
+	}
+
+	@Test
+	public void testSerializedRecipients() {
+		final var key = WebKey.ephemeral(Encryption.A128GCM);
+		final var serialized = IuJson.parse(WebEncryption.builder(Encryption.A128GCM).addRecipient(Algorithm.DIRECT)
+				.key(key).then().addRecipient(Algorithm.DIRECT).key(key).encrypt("foo").toString()).asJsonObject();
+
+		assertThrows(JsonbException.class, () -> Jwe
+				.parse(IuJson.object(serialized).add("recipients", IuJson.array()).build().toString()));
+		assertThrows(JsonbException.class, () -> Jwe.parse(IuJson.object(serialized)
+				.add("recipients", IuJson.array().add(IuJson.object().add("foo", "bar"))).build().toString()));
+		assertThrows(JsonbException.class,
+				() -> Jwe.parse(IuJson.object(serialized).addNull("recipients").build().toString()));
+
+		final var flattened = IuJson.object(serialized);
+		flattened.remove("recipients");
+		assertThrows(JsonbException.class, () -> Jwe.parse(flattened.add("foo", "bar").build().toString()));
+		assertThrows(JsonbException.class, () -> CryptJsonAdapters.JSONB.fromJson("[]", WebEncryption.class));
+		assertNull(CryptJsonAdapters.JSONB.fromJson("null", WebEncryption.class));
+	}
+
+	@Test
 	public void testFlattenedAndNotFlattened() {
-		assertThrows(IllegalArgumentException.class, () -> new Jwe(
-				IuJson.object().add("header", IuJson.object()).add("recipients", IuJson.array()).build().toString()));
+		final var protectedHeader = IuText.base64Url(IuText.utf8(IuJson.object().add("alg", Algorithm.DIRECT.alg)
+				.add("enc", Encryption.A256GCM.enc).build().toString()));
+		assertThrows(JsonbException.class,
+				() -> Jwe.parse(IuJson.object().add("protected", protectedHeader)
+						.add("recipients", IuJson.array().add(IuJson.object())).add("header", IuJson.object())
+						.build().toString()));
+	}
+
+	@Test
+	public void testFlattenedPerRecipientHeaderRoundTrip() {
+		final var key = WebKey.builder(WebKey.Type.RAW).keyId("k1").key(WebKey.ephemeral(Algorithm.A128KW).getKey())
+				.build();
+		final var encrypted = IuJson.parse(WebEncryption.builder(Encryption.AES_128_CBC_HMAC_SHA_256)
+				.protect(Param.ENCRYPTION).addRecipient(Algorithm.A128KW).keyId("k1").key(key).encrypt("foo").toString()).asJsonObject();
+		final var unprotected = encrypted.getJsonObject("unprotected");
+		assertEquals(Algorithm.A128KW.alg, unprotected.getString("alg"));
+		assertEquals("k1", unprotected.getString("kid"));
+		assertNull(encrypted.get("header"));
+
+		// alg and kid per-recipient, the rest shared
+		final var shared = IuJson.object(unprotected);
+		shared.remove("alg");
+		shared.remove("kid");
+		final var both = IuJson.object(encrypted) //
+				.add("unprotected", shared) //
+				.add("header", IuJson.object().add("alg", Algorithm.A128KW.alg).add("kid", "k1")) //
+				.build();
+
+		// all per-recipient
+		final var headerOnly = IuJson.object(encrypted);
+		headerOnly.remove("unprotected");
+		headerOnly.add("header", unprotected);
+
+		IuTestLogger.allow("iu.crypt.Jwe", Level.FINE);
+		for (final var flattened : IuIterable.iter(both, headerOnly.build())) {
+			final var parsed = WebEncryption.parse(flattened.toString());
+			final var recipient = parsed.getRecipients().iterator().next();
+			assertEquals(Algorithm.A128KW, recipient.getHeader().getAlgorithm());
+			assertEquals("k1", recipient.getHeader().getKeyId());
+			assertEquals("foo", parsed.decryptText(key));
+
+			// writes back as it was read
+			final var serialized = parsed.toString();
+			assertEquals(flattened, IuJson.parse(serialized));
+			final var reparsed = WebEncryption.parse(serialized);
+			assertEquals("k1", reparsed.getRecipients().iterator().next().getHeader().getKeyId());
+			assertEquals("foo", reparsed.decryptText(key));
+		}
 	}
 
 	@Test
 	public void testExcessCompact() {
 		assertThrows(IllegalArgumentException.class,
-				() -> new Jwe(WebEncryption.builder(Encryption.A128GCM).compact().addRecipient(Algorithm.DIRECT)
+				() -> Jwe.parse(WebEncryption.builder(Encryption.A128GCM).compact().addRecipient(Algorithm.DIRECT)
 						.key(WebKey.ephemeral(Encryption.A128GCM)).encrypt("foo").compact() + ".foo"));
 	}
 
@@ -337,7 +466,8 @@ public class JweTest {
 				.addRecipient(Algorithm.DIRECT).key(key).encrypt("foo");
 		assertEquals(IuJson.array().add(IuJson.object()).add(IuJson.object()).build(),
 				IuJson.parse(jwe.toString()).asJsonObject().getJsonArray("recipients"));
-		assertEquals(IuJson.parse(jwe.toString()), IuJson.parse(Jwe.JSON.fromJson(Jwe.JSON.toJson(jwe)).toString()));
+		assertEquals(IuJson.parse(jwe.toString()), IuJson.parse(
+				CryptJsonAdapters.JSONB.fromJson(CryptJsonAdapters.JSONB.toJson(jwe), WebEncryption.class).toString()));
 
 		final var jwe2 = WebEncryption.builder(Encryption.A128GCM).compact().addRecipient(Algorithm.DIRECT).key(key)
 				.encrypt("foo");
@@ -348,14 +478,16 @@ public class JweTest {
 		assertNull(jwe.getAdditionalData());
 		assertNull(IuJson.parse(jwe2.toString()).asJsonObject().getJsonArray("recipients"));
 		assertNull(IuJson.parse(jwe2.toString()).asJsonObject().getJsonObject("header"));
-		assertEquals(IuJson.parse(jwe2.toString()), IuJson.parse(Jwe.JSON.fromJson(Jwe.JSON.toJson(jwe2)).toString()));
+		assertEquals(IuJson.parse(jwe2.toString()), IuJson.parse(CryptJsonAdapters.JSONB
+				.fromJson(CryptJsonAdapters.JSONB.toJson(jwe2), WebEncryption.class).toString()));
 
 		final var jwe3 = WebEncryption.builder(Encryption.A128GCM).protect(Param.ENCRYPTION, Param.ZIP, Param.ALGORITHM)
 				.addRecipient(Algorithm.DIRECT).keyId(IdGenerator.generateId()).key(key).then()
 				.addRecipient(Algorithm.DIRECT).keyId(IdGenerator.generateId()).key(key).encrypt("foo");
 		assertNotNull(IuJson.parse(jwe3.toString()).asJsonObject().getJsonArray("recipients"));
 		assertNull(IuJson.parse(jwe3.toString()).asJsonObject().getJsonObject("unprotected"));
-		assertEquals(IuJson.parse(jwe3.toString()), IuJson.parse(Jwe.JSON.fromJson(Jwe.JSON.toJson(jwe3)).toString()));
+		assertEquals(IuJson.parse(jwe3.toString()), IuJson.parse(CryptJsonAdapters.JSONB
+				.fromJson(CryptJsonAdapters.JSONB.toJson(jwe3), WebEncryption.class).toString()));
 
 	}
 
@@ -374,8 +506,9 @@ public class JweTest {
 				.addRecipient(Algorithm.DIRECT).key(jwk).encrypt(id);
 		final var serialized = IuJson.parse(jwe.toString()).asJsonObject();
 
-		final var iv = Arrays.copyOf(CryptJsonAdapters.B64URL.fromJson(serialized.get("iv")), 12);
-		final var cipherText = CryptJsonAdapters.B64URL.fromJson(serialized.get("cipher_text"));
+		final var iv = Arrays.copyOf(CryptJsonAdapters.JSONB.fromJson(serialized.get("iv").toString(), byte[].class),
+				12);
+		final var cipherText = CryptJsonAdapters.JSONB.fromJson(serialized.get("ciphertext").toString(), byte[].class);
 		final var macInput = ByteBuffer.wrap(new byte[iv.length + cipherText.length + 8]);
 		macInput.put(iv);
 		macInput.put(cipherText);
@@ -400,7 +533,8 @@ public class JweTest {
 				.addRecipient(Algorithm.DIRECT).key(jwk).encrypt(id);
 		final var serialized = IuJson.parse(jwe.toString()).asJsonObject();
 
-		final var iv = Arrays.copyOf(CryptJsonAdapters.B64URL.fromJson(serialized.get("iv")), 11);
+		final var iv = Arrays.copyOf(CryptJsonAdapters.JSONB.fromJson(serialized.get("iv").toString(), byte[].class),
+				11);
 
 		final var b = IuJson.object(serialized);
 		b.add("iv", IuText.base64Url(iv));

@@ -32,7 +32,10 @@
 package iu.type;
 
 import java.beans.PropertyDescriptor;
+import java.util.Collections;
+import java.util.Map;
 import java.util.Objects;
+import java.util.WeakHashMap;
 
 import edu.iu.IuException;
 import edu.iu.type.IuProperty;
@@ -51,6 +54,7 @@ final class PropertyFacade<D, T> extends ElementBase implements IuProperty<D, T>
 	private final TypeFacade<?, D> declaringType;
 	private final MethodFacade<D, T> read;
 	private final MethodFacade<D, Void> write;
+	private final Map<Class<?>, Boolean> writeOverridden = Collections.synchronizedMap(new WeakHashMap<>());
 
 	/**
 	 * Facade constructor.
@@ -120,22 +124,51 @@ final class PropertyFacade<D, T> extends ElementBase implements IuProperty<D, T>
 		return write;
 	}
 
-	@Override
-	public T get(Object o) {
+	private MethodFacade<D, T> readMethod() {
 		checkSealed();
 		if (read == null)
 			throw new IllegalStateException("Property " + name() + " is not readable for " + type);
 		else
-			return IuException.unchecked(() -> read.exec(o));
+			return read;
 	}
 
-	@Override
-	public void set(Object o, T value) {
+	private MethodFacade<D, Void> writeMethod() {
 		checkSealed();
 		if (write == null)
 			throw new IllegalStateException("Property " + name() + " is not writable for " + type);
 		else
-			IuException.unchecked(() -> write.exec(o, value));
+			return write;
+	}
+
+	@Override
+	public T get(Object o) {
+		final var read = readMethod();
+		return IuException.unchecked(() -> read.exec(o));
+	}
+
+	@Override
+	public void set(Object o, T value) {
+		final var write = writeMethod();
+		IuException.unchecked(() -> write.exec(o, value));
+	}
+
+	@Override
+	public T getDirect(Object o) {
+		final var read = readMethod();
+		return IuException.unchecked(() -> read.invoke(o));
+	}
+
+	@Override
+	public void setDirect(Object o, T value) {
+		final var write = writeMethod();
+		IuException.unchecked(() -> write.invoke(o, value));
+	}
+
+	@Override
+	public boolean isWriteOverridden(Class<?> instanceClass) {
+		checkSealed();
+		return write != null //
+				&& writeOverridden.computeIfAbsent(instanceClass, c -> TypeUtils.isOverridden(write.annotatedElement, c));
 	}
 
 	@Override

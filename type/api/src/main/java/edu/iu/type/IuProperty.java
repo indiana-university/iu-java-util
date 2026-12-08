@@ -62,6 +62,41 @@ public interface IuProperty<D, T> extends IuAttribute<D, T> {
 	IuMethod<D, Void> write();
 
 	/**
+	 * {@inheritDoc}
+	 *
+	 * <p>
+	 * Invokes the {@link #read() read method} through
+	 * {@link IuMethod#exec(Object...)}, so interceptors that apply to the read
+	 * method run.
+	 * </p>
+	 *
+	 * @param o object
+	 * @return property value
+	 * @throws IllegalStateException if the property is not {@link #canRead()
+	 *                               readable}
+	 */
+	@Override
+	T get(Object o);
+
+	/**
+	 * {@inheritDoc}
+	 *
+	 * <p>
+	 * Invokes the {@link #write() write method} through
+	 * {@link IuMethod#exec(Object...)}, so interceptors that apply to the write
+	 * method run. Resource injection by the implementation module is a container
+	 * operation, and does not run interceptors.
+	 * </p>
+	 *
+	 * @param o     object
+	 * @param value property value
+	 * @throws IllegalStateException if the property is not {@link #canWrite()
+	 *                               writable}
+	 */
+	@Override
+	void set(Object o, T value);
+
+	/**
 	 * Determines if the property is readable.
 	 * 
 	 * @return true if the property is readable, else false.

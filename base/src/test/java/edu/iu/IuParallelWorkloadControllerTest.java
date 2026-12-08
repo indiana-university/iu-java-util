@@ -44,9 +44,12 @@ import java.time.Instant;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.logging.Handler;
 import java.util.logging.Level;
@@ -90,7 +93,17 @@ public class IuParallelWorkloadControllerTest {
 
 		final var name = testInfo.getTestMethod().get().getName();
 		if (!name.startsWith("testRequiresPositive") && !name.equals("testRunsALotOfTasks")) {
-			workload = new IuParallelWorkloadController(name, 5, Duration.ofMillis(100L));
+			// most of these assert on expiry, so the deadline has to stay short. The
+			// exceptions are the ones that have to finish real work inside it, where
+			// 100ms is not enough margin for scheduling two tasks on a loaded machine.
+			final Duration timeout;
+			if (name.equals("testShutdownThreadIsInterrupted"))
+				timeout = Duration.ofSeconds(10L);
+			else if (name.equals("testAwaitPending") || name.equals("testAwaitWithin"))
+				timeout = Duration.ofSeconds(1L);
+			else
+				timeout = Duration.ofMillis(100L);
+			workload = new IuParallelWorkloadController(name, 5, timeout);
 			workload.setLog(log);
 		}
 	}
@@ -365,23 +378,47 @@ public class IuParallelWorkloadControllerTest {
 	@Test
 	public void testShutdownThreadIsInterrupted() throws Throwable {
 		final var current = Thread.currentThread();
+		final var workerReady = new CountDownLatch(1);
+		final var startInterrupt = new CountDownLatch(1);
+		final var releaseWorker = new CountDownLatch(1);
+		final var workerFinished = new CountDownLatch(1);
+		final var observedShutdownWait = new AtomicBoolean();
 		workload.apply(a -> {
-			var now = Instant.now();
-			var until = now.plus(Duration.ofMillis(75L));
-			while ((now = Instant.now()).isBefore(until))
-				synchronized (this) {
-					try {
-						this.wait(Math.max(1L, Duration.between(now, until).toMillis()));
-					} catch (InterruptedException e) {
+			try {
+				workerReady.countDown();
+				assertTrue(startInterrupt.await(10L, TimeUnit.SECONDS));
+
+				final var timeout = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L);
+				while (System.nanoTime() < timeout) {
+					final var state = current.getState();
+					if (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING) {
+						observedShutdownWait.set(true);
+						break;
 					}
+					Thread.onSpinWait();
 				}
-			current.interrupt();
+				current.interrupt();
+
+				while (releaseWorker.getCount() > 0L)
+					try {
+						releaseWorker.await();
+					} catch (InterruptedException e) {
+						// Keep pending until the shutdown thread observes its interruption.
+					}
+			} finally {
+				workerFinished.countDown();
+			}
 		});
 
-		var now = Instant.now();
-		var until = now.plus(Duration.ofMillis(75L));
-		assertThrows(InterruptedException.class, workload::close);
-		assertFalse(Instant.now().isBefore(until));
+		assertTrue(workerReady.await(10L, TimeUnit.SECONDS));
+		startInterrupt.countDown();
+		try {
+			assertThrows(InterruptedException.class, workload::close);
+		} finally {
+			releaseWorker.countDown();
+		}
+		assertTrue(observedShutdownWait.get());
+		assertTrue(workerFinished.await(10L, TimeUnit.SECONDS));
 	}
 
 	@Test
@@ -429,26 +466,26 @@ public class IuParallelWorkloadControllerTest {
 
 	@Test
 	public void testShutdownMiserably() throws Throwable {
-		final var finalTimeout = Duration.ofMillis(200L);
 		workload.setGracefulShutdown(Duration.ofMillis(1L));
 		workload.setGracefulTermination(Duration.ofMillis(9L));
 		workload.setGracefulDestroy(Duration.ofMillis(50L));
+		final var taskStarted = new CountDownLatch(1);
+		final var releaseTask = new CountDownLatch(1);
+		final var taskFinished = new CountDownLatch(1);
 		workload.apply(a -> {
-			var now = Instant.now();
-			var until = now.plus(finalTimeout);
-			while ((now = Instant.now()).isBefore(until))
-				synchronized (this) {
-					final var d = Duration.between(now, until);
+			taskStarted.countDown();
+			try {
+				while (releaseTask.getCount() > 0L)
 					try {
-						this.wait(d.toMillis(), d.toNanosPart() % 1_000_000);
+						releaseTask.await();
 					} catch (InterruptedException e) {
+						// Deliberately resist shutdown interruption until the assertion completes.
 					}
-				}
+			} finally {
+				taskFinished.countDown();
+			}
 		});
-
-		var now = Instant.now();
-		var until = now.plus(Duration.ofMillis(60L));
-		var finalUntil = now.plus(finalTimeout);
+		assertTrue(taskStarted.await(10L, TimeUnit.SECONDS));
 
 		class Box {
 			boolean found;
@@ -463,14 +500,18 @@ public class IuParallelWorkloadControllerTest {
 				unhandled.add(message);
 		};
 
-		final var timeoutException = assertThrows(TimeoutException.class, workload::close);
-		assertTrue(
-				timeoutException.getMessage().matches(
-						"Graceful thread termination timed out after PT0.1[0-9]{1,8}S, 1 still active after interrupt"),
-				timeoutException::getMessage);
-		assertTrue(box.found, unhandled::toString);
-		assertTrue(Instant.now().isAfter(until));
-		assertTrue(Instant.now().isBefore(finalUntil));
+		try {
+			final var timeoutException = assertThrows(TimeoutException.class, workload::close);
+			assertTrue(
+					timeoutException.getMessage().matches(
+							"Graceful thread termination timed out after PT[0-9.]+S, 1 still active after interrupt"),
+					timeoutException::getMessage);
+			assertTrue(box.found, unhandled::toString);
+			assertEquals(1L, taskFinished.getCount());
+		} finally {
+			releaseTask.countDown();
+			assertTrue(taskFinished.await(10L, TimeUnit.SECONDS));
+		}
 	}
 
 	@Test

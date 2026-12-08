@@ -1,51 +1,174 @@
 # Description
 # -----------
-# This workflow is intended to run to deploy release from main branch. 
-# It must be executed manually.
+# This workflow deploys a release. A release is cut by pushing a `v*` tag on a
+# commit in the `main` branch's history whose project version is the tag
+# without its leading `v`. The first steps refuse a tag anywhere else, or one
+# that disagrees with the POM, which guards against tagging the wrong commit.
+# They are not the security control: a run executes the workflow of the commit
+# it was tagged on.
+#
+# The deploy job runs in the `release` environment. Restrict that environment
+# to `v*` tags, and limit who may create them with a tag ruleset, so only a
+# release can use its secrets. It also mounts no host Maven repository: the
+# branch workflows share one on the runner host, and Maven trusts whatever is
+# already cached there without re-verifying it, so a branch build could plant
+# a plugin or dependency that a release would then run. A release resolves
+# everything from the remote repository into a clean container instead.
+#
+# Releases never overlap. GitHub holds at most one release waiting behind the
+# one running, though: a tag pushed while another is already waiting cancels
+# the waiting one, which then has to be re-run.
+#
+# Documentation is published to github_pages under docs/<tag>.
 
 name: Main Branch
 
 on:
-  workflow_dispatch:
+  push:
+    tags: [ v* ]
 
 env:
   TZ: America/Indianapolis
 
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 jobs:
   deploy:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     name: Verify and Deploy Maven Project
+    runs-on: [ Linux ]
+    environment: release
+    container:
+      image: registry.docker.iu.edu/esas-build-prod/esas-java-build
+      credentials:
+        username: ${{ secrets.REGISTRY_USERNAME }}
+        password: ${{ secrets.REGISTRY_PASSWORD }}
+
+    services:
+      postgres:
+        image: postgres
+        command: -c max_prepared_transactions=10
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          PGTZ: America/Indiana/Indianapolis
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    outputs:
+      documentation: ${{ steps.docs.outputs.documentation }}
+
+    steps:
+      - name: Create gitconfig
+        env:
+          GITCONFIG: ${{ secrets.GITCONFIG }}
+        run: printf '%s' "$GITCONFIG" > /tmp/.gitconfig
+
+      - name: Clone GitHub repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+        env:
+          GIT_CONFIG_GLOBAL: /tmp/.gitconfig
+
+      - name: Verify release tag is on main
+        run: |
+          if ! git -c safe.directory="$GITHUB_WORKSPACE" merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on the main branch; releases are tagged on main"
+            exit 1
+          fi
+
+      - name: Create maven settings.xml
+        env:
+          MAVEN_SETTINGS: ${{ secrets.MAVEN_SETTINGS }}
+        run: |
+          mkdir -p /root/.m2
+          printf '%s' "$MAVEN_SETTINGS" > /root/.m2/settings.xml
+
+      - name: Verify release tag matches project version
+        run: |
+          version=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout --batch-mode -N)
+          if [ "$version" != "${GITHUB_REF_NAME#v}" ]; then
+            echo "::error::$GITHUB_REF_NAME does not match project version $version"
+            exit 1
+          fi
+
+      - name: Compile and Build Javadoc
+        id: compile
+        run: |
+          mvn clean verify -DskipTests -U --batch-mode
+
+      - name: Verify and Deploy
+        env:
+          POSTGRES_HOST: postgres
+          POSTGRES_PORT: 5432
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          TZ: America/Indiana/Indianapolis
+        run: |
+          mvn deploy -DdeployAtEnd=true --batch-mode
+
+      - name: Package Documentation
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        run: |
+          find . -type d -regex '.*/\(apidocs\|jacoco\(-aggregate\)?\)' | cut -b3- | grep -v '^docs/' > /tmp/documentation.list || true
+          tar czf documentation.tar.gz -T /tmp/documentation.list
+
+      - name: Upload Documentation
+        id: upload-docs
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: documentation
+          if-no-files-found: error
+          retention-days: 1
+          path: documentation.tar.gz
+
+      - name: Record Documentation Upload
+        id: docs
+        if: ${{ !cancelled() && steps.upload-docs.outcome == 'success' }}
+        run: echo "documentation=uploaded" >> "$GITHUB_OUTPUT"
+
+  publish-docs:
+    name: Publish Documentation
+    needs: deploy
+    if: ${{ !cancelled() && needs.deploy.outputs.documentation == 'uploaded' }}
     runs-on: [ Linux ]
     container:
       image: registry.docker.iu.edu/esas-build-prod/esas-java-build
       credentials:
         username: ${{ secrets.REGISTRY_USERNAME }}
         password: ${{ secrets.REGISTRY_PASSWORD }}
-      volumes:
-        - /opt/actions/cache/m2/repository:/root/.m2/repository
+
+    permissions:
+      contents: write
 
     steps:
-       - name: Create gitconfig
-         run: echo -n '${{ secrets.GITCONFIG }}' > /tmp/.gitconfig
+      - name: Create gitconfig
+        env:
+          GITCONFIG: ${{ secrets.GITCONFIG }}
+        run: printf '%s' "$GITCONFIG" > /tmp/.gitconfig
 
-       - name: Clone GitHub repository
-         uses: actions/checkout@v4
-         env:
+      - name: Clone GitHub repository
+        uses: actions/checkout@v7
+        env:
           GIT_CONFIG_GLOBAL: /tmp/.gitconfig
 
-       - name: Create maven settings.xml
-         run: echo -n '${{ secrets.MAVEN_SETTINGS }}' > /root/.m2/settings.xml
+      - name: Download Documentation
+        uses: actions/download-artifact@v4
+        with:
+          name: documentation
 
-       - name: Compile, Verify, and Build Javadoc
-         id: verify
-         run: |
-          mvn clean verify -U --batch-mode
-          
-       - name: Deploy Artifacts
-         run: |
-          mvn deploy -DskipTests --batch-mode
-
-       - name: Publish Documentation
-         if: steps.verify.outcome == 'success'
-         run: |
+      - name: Publish Documentation
+        run: |
+          tar xzf documentation.tar.gz
+          rm documentation.tar.gz
           publish_docs

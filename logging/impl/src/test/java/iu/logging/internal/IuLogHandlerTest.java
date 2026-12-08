@@ -39,12 +39,15 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -193,6 +196,23 @@ public class IuLogHandlerTest extends IuLoggingTestCase {
 	}
 
 	@Test
+	public void testPurgeRemovesExpiredEvents() {
+		final var env = mock(LogEnvironment.class);
+		final var record = new LogRecord(Level.INFO, IdGenerator.generateId());
+		record.setInstant(Instant.now().minus(Duration.ofDays(2L)));
+		try (final var mockProcessLogger = mockStatic(ProcessLogger.class); //
+				final var mockBootstrap = mockStatic(Bootstrap.class); //
+				final var logHandler = new IuLogHandler()) {
+			mockBootstrap.when(() -> Bootstrap.getEnvironment()).thenReturn(env);
+			logHandler.publish(record);
+			logHandler.purge();
+			try (final var sub = logHandler.subscribe()) {
+				assertEquals(0L, sub.available());
+			}
+		}
+	}
+
+	@Test
 	public void testFileAndConsole() throws IOException {
 		final var env = mock(LogEnvironment.class);
 		final var path = Path.of("target", "logs", IdGenerator.generateId());
@@ -233,13 +253,15 @@ public class IuLogHandlerTest extends IuLoggingTestCase {
 				Spliterator<IuLogEvent> split;
 				while ((split = stream.trySplit()) != null) {
 					for (final var a : IuIterable.of(StreamSupport.stream(split, false)::iterator)) {
-						final var message = a.export();
+						final var exported = new ByteArrayOutputStream();
+						a.export(new PrintStream(exported));
+						final var message = exported.toString();
 						final var formatted = a.format();
 						debugControl.append(formatted).append(System.lineSeparator());
 						if (a.getLevel().intValue() >= Level.WARNING.intValue()) {
 							if (firstMessage == null)
 								firstMessage = message;
-							outControl.append(message).append(System.lineSeparator());
+							outControl.append(message);
 							infoControl.append(formatted).append(System.lineSeparator());
 							errorControl.append(formatted).append(System.lineSeparator());
 						} else if (traceName.equals(a.getLoggerName()))
@@ -289,6 +311,46 @@ public class IuLogHandlerTest extends IuLoggingTestCase {
 			throw e;
 		}
 
+	}
+
+	@Test
+	public void testRejectsOutOfRangeFileSettings() {
+		// zero would be accepted by a plain parse and then wedge LogFilePublisher.flush()
+		// on its first rotation, holding the cross-process lock while it spins
+		for (final var property : new String[] { "iu.logging.file.nLimit", "iu.logging.file.maxSize" })
+			try {
+				System.setProperty(property, "0");
+				final var e = assertThrows(IllegalArgumentException.class, () -> {
+					try (final var logHandler = new IuLogHandler()) {
+						fail("expected " + property + " 0 to be rejected, got " + logHandler);
+					}
+				});
+				assertEquals("Invalid " + property + " 0", e.getMessage());
+			} finally {
+				System.getProperties().remove(property);
+			}
+	}
+
+	@Test
+	public void testRejectsExcessiveNLimit() {
+		// rotate() visits every slot up to nLimit on each rotation, holding the
+		// cross-process lock; an unbounded value would loop ~2^31 times
+		final var property = "iu.logging.file.nLimit";
+		final var excessive = Integer.toString(IuLogHandler.MAX_FILE_N_LIMIT + 1);
+		try {
+			System.setProperty(property, excessive);
+			final var e = assertThrows(IllegalArgumentException.class, () -> {
+				try (final var logHandler = new IuLogHandler()) {
+					fail("expected " + property + " " + excessive + " to be rejected, got " + logHandler);
+				}
+			});
+			assertEquals("Invalid " + property + " " + excessive, e.getMessage());
+
+			System.setProperty(property, Integer.toString(IuLogHandler.MAX_FILE_N_LIMIT));
+			assertDoesNotThrow(() -> new IuLogHandler().close());
+		} finally {
+			System.getProperties().remove(property);
+		}
 	}
 
 	@Test

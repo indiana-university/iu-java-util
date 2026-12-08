@@ -48,10 +48,9 @@ public class InMemoryDataStore implements IuDataStore {
 		@Override
 		public void run() {
 			final var purgeTime = Instant.now();
-			final var i = data.values().iterator();
-			while (i.hasNext())
-				if (i.next().purgeTime.isBefore(purgeTime))
-					i.remove();
+			// removes each entry only if it still maps to the expired value tested, so a
+			// value stored concurrently under the same key is never swept with it
+			data.values().removeIf(p -> p.purgeTime.isBefore(purgeTime));
 		}
 	}
 
@@ -88,12 +87,46 @@ public class InMemoryDataStore implements IuDataStore {
 
 	}
 
+	/**
+	 * Listing entry.
+	 *
+	 * <p>
+	 * Holds the key rather than the data it names, and resolves against the map as
+	 * it is read, so an entry that expires between being listed and being read
+	 * reports as gone rather than serving what it held.
+	 * </p>
+	 */
+	private class Entry implements IuDataStoreEntry {
+		private final Key key;
+
+		private Entry(Key key) {
+			this.key = key;
+		}
+
+		@Override
+		public String getName() {
+			return IuText.base64Url(key.key);
+		}
+
+		@Override
+		public Instant getModified() {
+			return IuObject.convert(purgeable(key), p -> p.modified);
+		}
+
+		@Override
+		public byte[] getData() {
+			return IuObject.convert(purgeable(key), p -> p.data);
+		}
+	}
+
 	private static class PurgeableData {
 		private byte[] data;
 		private Instant purgeTime;
+		private Instant modified;
 
-		private PurgeableData(byte[] data, Instant purgeTime) {
+		private PurgeableData(byte[] data, Instant modified, Instant purgeTime) {
 			this.data = data;
+			this.modified = modified;
 			this.purgeTime = purgeTime;
 		}
 	}
@@ -108,25 +141,67 @@ public class InMemoryDataStore implements IuDataStore {
 		purgeTimer.schedule(new PurgeTask(), 1500L, 1500L);
 	}
 
+	/**
+	 * Computes the purge time for a value stored now.
+	 *
+	 * @param now time the value is stored
+	 * @param ttl time to live; {@literal null} for no expiration
+	 * @return purge time; {@link Instant#MAX} if {@code ttl} is {@literal null}
+	 */
+	static Instant purgeTime(Instant now, Duration ttl) {
+		if (ttl == null)
+			return Instant.MAX;
+		else
+			return now.plus(ttl);
+	}
+
 	@Override
-	public Iterable<?> list() {
-		return IuIterable.map(data.keySet(), k -> k.key);
+	public Iterable<IuDataStoreEntry> list() {
+		return IuIterable.map(data.keySet(), Entry::new);
+	}
+
+	/**
+	 * Gets the unexpired entry stored for a key, purging it if it has expired since
+	 * the last sweep.
+	 *
+	 * @param dkey map key
+	 * @return entry stored for {@code dkey}; null if none is stored or the entry
+	 *         has expired
+	 */
+	private PurgeableData purgeable(Key dkey) {
+		final var purgeable = data.get(dkey);
+
+		if (purgeable != null //
+				&& purgeable.purgeTime.isBefore(Instant.now())) {
+			// conditional, so a value stored concurrently by putIfAbsent() or
+			// getAndPut() after the expired one was read is left in place
+			data.remove(dkey, purgeable);
+			return null;
+		}
+
+		return purgeable;
+	}
+
+	/**
+	 * Gets the unexpired entry stored for a key.
+	 *
+	 * @param key data key
+	 * @return entry stored for {@code key}; null if none is stored or the entry has
+	 *         expired
+	 */
+	private PurgeableData purgeable(byte[] key) {
+		Objects.requireNonNull(key, "key is required");
+		return purgeable(new Key(key));
 	}
 
 	@Override
 	public byte[] get(byte[] key) {
-		Objects.requireNonNull(key, "key is required");
+		return IuObject.convert(purgeable(key), p -> p.data);
+	}
 
-		final var dkey = new Key(key);
-		final var session = data.get(dkey);
-
-		if (session != null //
-				&& session.purgeTime.isBefore(Instant.now())) {
-			data.remove(dkey);
-			return null;
-		}
-
-		return session != null ? session.data : null;
+	@Override
+	public Instant lastModified(byte[] key) {
+		return IuObject.convert(purgeable(key), p -> p.modified);
 	}
 
 	@Override
@@ -141,8 +216,49 @@ public class InMemoryDataStore implements IuDataStore {
 		final var dkey = new Key(key);
 		if (value == null)
 			this.data.remove(dkey);
-		else
-			this.data.put(dkey, new PurgeableData(value, Instant.now().plus(ttl)));
+		else {
+			final var now = Instant.now();
+			this.data.put(dkey, new PurgeableData(value, now, purgeTime(now, ttl)));
+		}
+	}
+
+	@Override
+	public boolean putIfAbsent(byte[] key, byte[] value, Duration ttl) {
+		Objects.requireNonNull(key, "key is required");
+		Objects.requireNonNull(value, "value is required");
+
+		final var dkey = new Key(key);
+		final var now = Instant.now();
+		final var candidate = new PurgeableData(value, now, purgeTime(now, ttl));
+
+		// merge() calls the remapping function only when an entry is already present,
+		// so a fresh key is stored as candidate without it running at all; either way
+		// the whole decision is made under the map's own per-bin lock, which is what
+		// keeps two racing callers from both reading "absent"
+		final var stored = this.data.merge(dkey, candidate,
+				(current, ignored) -> current.purgeTime.isBefore(now) ? candidate : current);
+
+		return stored == candidate;
+	}
+
+	@Override
+	public byte[] getAndPut(byte[] key, byte[] value, Duration ttl) {
+		Objects.requireNonNull(key, "key is required");
+		Objects.requireNonNull(value, "value is required");
+
+		final var dkey = new Key(key);
+		final var now = Instant.now();
+		final var previous = new PurgeableData[1];
+
+		// compute() runs under the map's per-bin lock, so the read of whatever was
+		// there and the write of the replacement happen as one step; a racing caller
+		// either runs entirely before or entirely after, never interleaved with it
+		this.data.compute(dkey, (k, current) -> {
+			previous[0] = (current != null && !current.purgeTime.isBefore(now)) ? current : null;
+			return new PurgeableData(value, now, purgeTime(now, ttl));
+		});
+
+		return previous[0] == null ? null : previous[0].data;
 	}
 
 }

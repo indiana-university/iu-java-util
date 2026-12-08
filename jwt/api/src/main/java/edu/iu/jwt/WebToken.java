@@ -41,11 +41,100 @@ import edu.iu.crypt.WebEncryption.Encryption;
 import edu.iu.crypt.WebKey;
 import edu.iu.crypt.WebKey.Algorithm;
 import iu.jwt.spi.Init;
+import jakarta.json.bind.Jsonb;
+import jakarta.json.bind.JsonbConfig;
+import jakarta.json.bind.adapter.JsonbAdapter;
+import jakarta.json.bind.serializer.JsonbDeserializer;
+import jakarta.json.bind.serializer.JsonbSerializer;
 
 /**
  * Represents a JSON Web Token (JWT).
  */
 public interface WebToken {
+
+	/**
+	 * Gets the {@link Jsonb} instance that converts token claims, for modules that
+	 * carry claim values in tokens of their own, such as session and OIDC.
+	 *
+	 * <p>
+	 * Configured for web crypto, with property names in snake_case, and every
+	 * {@link Instant} as a <a href=
+	 * "https://datatracker.ietf.org/doc/html/rfc7519#section-2">NumericDate</a>,
+	 * seconds since the epoch; plus the components registered here. Created on
+	 * first use, including a token built, parsed, or verified, which seals
+	 * registration.
+	 * </p>
+	 *
+	 * @return {@link Jsonb}
+	 */
+	static Jsonb jsonb() {
+		return Init.SPI.getJsonb();
+	}
+
+	/**
+	 * Gets a {@link JsonbConfig} instance that converts token claims, for modules
+	 * that carry claim values in tokens of their own, such as session and OIDC.
+	 *
+	 * <p>
+	 * Configured for web crypto, with property names in snake_case, and every
+	 * {@link Instant} as a <a href=
+	 * "https://datatracker.ietf.org/doc/html/rfc7519#section-2">NumericDate</a>,
+	 * seconds since the epoch; plus the components registered here. Created on
+	 * first use, including a token built, parsed, or verified, which seals
+	 * registration.
+	 * </p>
+	 *
+	 * @return {@link JsonbConfig} that can be modified to create a custom
+	 *         {@link Jsonb} instance without affecting other instances.
+	 */
+	static JsonbConfig jsonbConfig() {
+		return Init.SPI.getJsonbConfig();
+	}
+
+	/**
+	 * Registers a JSON-B adapter for claim values.
+	 *
+	 * <p>
+	 * A lambda has no type arguments to name the types it adapts; wrap it with
+	 * {@code IuJsonAdapter.typedAdapter}.
+	 * </p>
+	 *
+	 * @param adapter {@link JsonbAdapter}
+	 * @throws IllegalStateException if {@link #jsonb()} has been created
+	 */
+	static void registerAdapter(JsonbAdapter<?, ?> adapter) {
+		Init.SPI.registerAdapter(adapter);
+	}
+
+	/**
+	 * Registers a JSON-B serializer for claim values.
+	 *
+	 * <p>
+	 * A lambda has no type argument to name the type it serializes; wrap it with
+	 * {@code IuJsonAdapter.typedSerializer}.
+	 * </p>
+	 *
+	 * @param serializer {@link JsonbSerializer}
+	 * @throws IllegalStateException if {@link #jsonb()} has been created
+	 */
+	static void registerSerializer(JsonbSerializer<?> serializer) {
+		Init.SPI.registerSerializer(serializer);
+	}
+
+	/**
+	 * Registers a JSON-B deserializer for claim values.
+	 *
+	 * <p>
+	 * A lambda has no type argument to name the type it deserializes; wrap it with
+	 * {@code IuJsonAdapter.typedDeserializer}.
+	 * </p>
+	 *
+	 * @param deserializer {@link JsonbDeserializer}
+	 * @throws IllegalStateException if {@link #jsonb()} has been created
+	 */
+	static void registerDeserializer(JsonbDeserializer<?> deserializer) {
+		Init.SPI.registerDeserializer(deserializer);
+	}
 
 	/**
 	 * Gets a mutable {@link WebTokenBuilder} instance.
@@ -54,6 +143,44 @@ public interface WebToken {
 	 */
 	static WebTokenBuilder builder() {
 		return Init.SPI.getJwtBuilder();
+	}
+
+	/**
+	 * Creates a {@link WebToken} from claims that weren't received as a signed
+	 * token, such as a UserInfo response.
+	 *
+	 * <p>
+	 * The source is one of:
+	 * </p>
+	 * <ul>
+	 * <li>a {@code JsonObject} of claims</li>
+	 * <li>a {@link String} of JSON object text</li>
+	 * </ul>
+	 *
+	 * <p>
+	 * Either way, claims convert by {@link #jsonb()}, as for any token: snake_case
+	 * names, every {@link Instant} as a NumericDate, and the components registered
+	 * here.
+	 * </p>
+	 *
+	 * <p>
+	 * <strong>Doesn't verify a signature</strong>: the token is only as
+	 * trustworthy as the source it was created from. Use
+	 * {@link #verify(String, WebKey)} for a signed token. Point in time claims
+	 * {@code iat}, {@code nbf}, and {@code exp} are validated when present, as for
+	 * any token.
+	 * </p>
+	 *
+	 * @param source claims
+	 * @return {@link WebToken}
+	 * @throws IllegalArgumentException if the source isn't one of the types above,
+	 *                                  is the JSON text {@code null}, or a point
+	 *                                  in time claim is invalid or doesn't convert
+	 * @throws jakarta.json.bind.JsonbException if the source is text that isn't a
+	 *                                          JSON object
+	 */
+	static WebToken of(Object source) {
+		return Init.SPI.of(source);
 	}
 
 	/**
@@ -97,8 +224,9 @@ public interface WebToken {
 
 	/**
 	 * Gets the token audience URIs.
-	 * 
-	 * @return at least one {@link URI}
+	 *
+	 * @return at least one {@link URI}; null if the token has no aud claim, or an
+	 *         empty one
 	 */
 	Iterable<URI> getAudience();
 
@@ -166,7 +294,17 @@ public interface WebToken {
 
 	/**
 	 * Gets a generic claim value.
-	 * 
+	 *
+	 * <p>
+	 * A claim with a single value, rather than a JSON array, reads as one value
+	 * when the type is an array or {@link Iterable}: {@code "aud": "a"} reads as
+	 * {@code URI[]} the same as {@code "aud": ["a"]}. The value is not split, so a
+	 * space-delimited claim such as {@code scope} reads as an array of one string.
+	 * A JSON null reads as null, not as an array holding null. {@code byte[]},
+	 * which converts from base64url text, and {@code JsonArray}, which
+	 * converts as itself, are not wrapped.
+	 * </p>
+	 *
 	 * @param name claim name
 	 * @param type claim type
 	 * @return claim value
@@ -175,7 +313,12 @@ public interface WebToken {
 
 	/**
 	 * Gets a claim value.
-	 * 
+	 *
+	 * <p>
+	 * Reads as {@link #getClaim(String, Type)}, including a single value as an
+	 * array of one.
+	 * </p>
+	 *
 	 * @param <T>  claim value type
 	 * @param name claim name
 	 * @param type claim type

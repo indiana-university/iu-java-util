@@ -40,6 +40,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -57,6 +58,7 @@ import edu.iu.IuDigest;
 import edu.iu.IuIterable;
 import edu.iu.IuText;
 import edu.iu.crypt.EphemeralKeys;
+import edu.iu.crypt.WebCryptoHeader;
 import edu.iu.crypt.WebEncryption.Encryption;
 import edu.iu.crypt.WebKey;
 import edu.iu.test.IuTestLogger;
@@ -87,9 +89,11 @@ public class SessionHandlerTest {
 	@Test
 	void testSessionCookieName() {
 		final var resourceUri = URI.create(IdGenerator.generateId());
-		final var handler = new SessionHandler(resourceUri, null, null);
-		assertEquals("iu-sk_" + IuText.base64Url(IuDigest.sha256(IuText.utf8(resourceUri.toString()))),
-				handler.getSessionCookieName());
+		final var config = configuration();
+		final var handler = new SessionHandler(resourceUri, () -> config, null);
+		final var seed = resourceUri + config.getJwk().getKeyId();
+		assertEquals("iu-sk_" + IuText.base64Url(IuDigest.sha256(IuText.utf8(seed))),
+				handler.getSessionCookieName(config));
 	}
 
 	@Test
@@ -101,7 +105,8 @@ public class SessionHandlerTest {
 	@Test
 	void testActivateNoCookies() {
 		final var resourceUri = URI.create(IdGenerator.generateId());
-		final var handler = new SessionHandler(resourceUri, null, null);
+		final var config = configuration();
+		final var handler = new SessionHandler(resourceUri, () -> config, null);
 		assertNull(handler.activate(null));
 		assertNull(handler.activate(IuIterable.iter()));
 	}
@@ -109,18 +114,20 @@ public class SessionHandlerTest {
 	@Test
 	void testActivateNotStored() {
 		final var resourceUri = URI.create(IdGenerator.generateId());
+		final var config = configuration();
 		final var store = mock(IuDataStore.class);
-		final var handler = new SessionHandler(resourceUri, null, store);
+		final var handler = new SessionHandler(resourceUri, () -> config, store);
 		final var secretKey = EphemeralKeys.secret("AES", 256);
-		final var cookie = new HttpCookie(handler.getSessionCookieName(), IuText.base64Url(secretKey));
+		final var cookie = new HttpCookie(handler.getSessionCookieName(config), IuText.base64Url(secretKey));
 		assertNull(handler.activate(IuIterable.iter(cookie)));
 	}
 
 	@Test
 	void testActivateDifferentCookie() {
 		final var resourceUri = URI.create(IdGenerator.generateId());
+		final var config = configuration();
 		final var store = mock(IuDataStore.class);
-		final var handler = new SessionHandler(resourceUri, null, store);
+		final var handler = new SessionHandler(resourceUri, () -> config, store);
 		final var secretKey = EphemeralKeys.secret("AES", 256);
 		final var cookie = new HttpCookie(IdGenerator.generateId(), IuText.base64Url(secretKey));
 		assertNull(handler.activate(IuIterable.iter(cookie)));
@@ -129,9 +136,10 @@ public class SessionHandlerTest {
 	@Test
 	void testActivateCorrupt() {
 		final var resourceUri = URI.create(IdGenerator.generateId());
+		final var config = configuration();
 		final var store = mock(IuDataStore.class);
-		final var handler = new SessionHandler(resourceUri, null, store);
-		final var cookie = new HttpCookie(handler.getSessionCookieName(), "!@#$%^");
+		final var handler = new SessionHandler(resourceUri, () -> config, store);
+		final var cookie = new HttpCookie(handler.getSessionCookieName(config), "!@#$%^");
 		IuTestLogger.expect(SessionHandler.class.getName(), Level.INFO, "Invalid session cookie value",
 				IllegalArgumentException.class);
 		assertNull(handler.activate(IuIterable.iter(cookie)));
@@ -140,14 +148,14 @@ public class SessionHandlerTest {
 	@Test
 	void testActivateSuccess() {
 		final var resourceUri = URI.create(IdGenerator.generateId());
-		final var config = mock(IuSessionConfiguration.class);
+		final var config = configuration();
 		final var store = mock(IuDataStore.class);
 		final var handler = new SessionHandler(resourceUri, () -> config, store);
 		final var secretKey = EphemeralKeys.secret("AES", 256);
 		final var hashKey = SessionHandler.hashKey(secretKey);
 		final var activated = IdGenerator.generateId();
 		when(store.get(hashKey)).thenReturn(IuText.utf8(activated));
-		final var cookie = new HttpCookie(handler.getSessionCookieName(), IuText.base64Url(secretKey));
+		final var cookie = new HttpCookie(handler.getSessionCookieName(config), IuText.base64Url(secretKey));
 		try (final var mockSession = mockConstruction(Session.class, (a, ctx) -> {
 			assertEquals(resourceUri, ctx.arguments().get(0));
 			assertEquals(activated, ctx.arguments().get(1));
@@ -160,19 +168,40 @@ public class SessionHandlerTest {
 	}
 
 	@Test
+	void testActivateSessionConstructorError() {
+		final var resourceUri = URI.create(IdGenerator.generateId());
+		final var config = configuration();
+		final var store = mock(IuDataStore.class);
+		final var handler = new SessionHandler(resourceUri, () -> config, store);
+		final var secretKey = EphemeralKeys.secret("AES", 256);
+		final var activated = IdGenerator.generateId();
+		when(store.get(SessionHandler.hashKey(secretKey))).thenReturn(IuText.utf8(activated));
+		final var cookie = new HttpCookie(handler.getSessionCookieName(config), IuText.base64Url(secretKey));
+		final var error = new Error();
+		IuTestLogger.expect(SessionHandler.class.getName(), Level.INFO, "Purging invalid session", Error.class,
+				thrown -> thrown == error);
+
+		try (final var mockWebCryptoHeader = mockStatic(WebCryptoHeader.class)) {
+			mockWebCryptoHeader.when(() -> WebCryptoHeader.getProtectedHeader(activated)).thenThrow(error);
+			assertNull(handler.activate(IuIterable.iter(cookie)));
+		}
+	}
+
+	@Test
 	void testStore() {
 		final var resourceUri = URI.create(IdGenerator.generateId());
-		final var config = mock(IuSessionConfiguration.class, CALLS_REAL_METHODS);
+		final var config = configuration();
 		when(config.getEnc()).thenReturn(Encryption.A256GCM);
 		final var store = mock(IuDataStore.class);
 		final var handler = new SessionHandler(resourceUri, () -> config, store);
 		final var stored = IdGenerator.generateId();
 		final var session = mock(Session.class);
 		when(session.tokenize(any(), eq(config))).thenReturn(stored);
+		when(session.getSameSite()).thenReturn("Lax");
 		final var setCookie = handler.store(session);
-		final var prefix = handler.getSessionCookieName() + "=";
+		final var prefix = handler.getSessionCookieName(config) + "=";
 		assertTrue(setCookie.startsWith(prefix), setCookie);
-		final var suffix = "; Path=" + resourceUri.getPath() + "; HttpOnly";
+		final var suffix = "; Path=" + resourceUri.getPath() + "; HttpOnly; SameSite=Lax";
 		assertTrue(setCookie.endsWith(suffix), setCookie);
 		final var secretKey = IuText
 				.base64Url(setCookie.substring(prefix.length(), setCookie.length() - suffix.length()));
@@ -183,16 +212,16 @@ public class SessionHandlerTest {
 	@Test
 	void testStoreStrictAndSecure() {
 		final var resourceUri = URI.create("https://" + IdGenerator.generateId());
-		final var config = mock(IuSessionConfiguration.class, CALLS_REAL_METHODS);
+		final var config = configuration();
 		when(config.getEnc()).thenReturn(Encryption.A256GCM);
 		final var store = mock(IuDataStore.class);
 		final var handler = new SessionHandler(resourceUri, () -> config, store);
 		final var stored = IdGenerator.generateId();
 		final var session = mock(Session.class);
 		when(session.tokenize(any(), eq(config))).thenReturn(stored);
-		when(session.isStrict()).thenReturn(true);
+		when(session.getSameSite()).thenReturn("Strict");
 		final var setCookie = handler.store(session);
-		final var prefix = handler.getSessionCookieName() + "=";
+		final var prefix = handler.getSessionCookieName(config) + "=";
 		assertTrue(setCookie.startsWith(prefix), setCookie);
 		final var suffix = "; Path=/; Secure; HttpOnly; SameSite=Strict";
 		assertTrue(setCookie.endsWith(suffix), setCookie);
@@ -203,9 +232,60 @@ public class SessionHandlerTest {
 	}
 
 	@Test
+	void testStoreSameSiteNone() {
+		final var resourceUri = URI.create("https://" + IdGenerator.generateId());
+		final var config = configuration();
+		when(config.getEnc()).thenReturn(Encryption.A256GCM);
+		final var store = mock(IuDataStore.class);
+		final var handler = new SessionHandler(resourceUri, () -> config, store);
+		final var session = mock(Session.class);
+		when(session.tokenize(any(), eq(config))).thenReturn(IdGenerator.generateId());
+		when(session.getSameSite()).thenReturn("None");
+
+		final var setCookie = handler.store(session);
+
+		assertTrue(setCookie.endsWith("; Path=/; Secure; HttpOnly; SameSite=None"), setCookie);
+		assertEquals(setCookie.indexOf("; Secure"), setCookie.lastIndexOf("; Secure"), setCookie);
+	}
+
+	@Test
+	void testStoreSameSiteNoneAlwaysSecure() {
+		final var resourceUri = URI.create("http://localhost/" + IdGenerator.generateId());
+		final var config = configuration();
+		when(config.getEnc()).thenReturn(Encryption.A256GCM);
+		final var store = mock(IuDataStore.class);
+		final var handler = new SessionHandler(resourceUri, () -> config, store);
+		final var session = mock(Session.class);
+		when(session.tokenize(any(), eq(config))).thenReturn(IdGenerator.generateId());
+		when(session.getSameSite()).thenReturn("None");
+
+		final var setCookie = handler.store(session);
+
+		assertTrue(setCookie.endsWith("; Path=" + resourceUri.getPath() + "; Secure; HttpOnly; SameSite=None"),
+				setCookie);
+		assertEquals(setCookie.indexOf("; Secure"), setCookie.lastIndexOf("; Secure"), setCookie);
+	}
+
+	@Test
+	void testStoreWithoutSameSite() {
+		final var resourceUri = URI.create(IdGenerator.generateId());
+		final var config = configuration();
+		when(config.getEnc()).thenReturn(Encryption.A256GCM);
+		final var store = mock(IuDataStore.class);
+		final var handler = new SessionHandler(resourceUri, () -> config, store);
+		final var session = mock(Session.class);
+		when(session.tokenize(any(), eq(config))).thenReturn(IdGenerator.generateId());
+
+		final var setCookie = handler.store(session);
+
+		assertTrue(setCookie.endsWith("; Path=" + resourceUri.getPath() + "; HttpOnly"), setCookie);
+	}
+
+	@Test
 	void testRemoveNoCookies() {
 		final var resourceUri = URI.create(IdGenerator.generateId());
-		final var handler = new SessionHandler(resourceUri, null, null);
+		final var config = configuration();
+		final var handler = new SessionHandler(resourceUri, () -> config, null);
 		handler.remove(null);
 		handler.remove(IuIterable.iter());
 	}
@@ -213,10 +293,11 @@ public class SessionHandlerTest {
 	@Test
 	void testRemoveSuccess() {
 		final var resourceUri = URI.create(IdGenerator.generateId());
+		final var config = configuration();
 		final var store = mock(IuDataStore.class);
-		final var handler = new SessionHandler(resourceUri, null, store);
+		final var handler = new SessionHandler(resourceUri, () -> config, store);
 		final var secretKey = EphemeralKeys.secret("AES", 256);
-		final var cookie = new HttpCookie(handler.getSessionCookieName(), IuText.base64Url(secretKey));
+		final var cookie = new HttpCookie(handler.getSessionCookieName(config), IuText.base64Url(secretKey));
 		handler.remove(IuIterable.iter(cookie));
 		verify(store).put(SessionHandler.hashKey(secretKey), null);
 	}
@@ -224,8 +305,9 @@ public class SessionHandlerTest {
 	@Test
 	void testRemoveDifferentCookie() {
 		final var resourceUri = URI.create(IdGenerator.generateId());
+		final var config = configuration();
 		final var store = mock(IuDataStore.class);
-		final var handler = new SessionHandler(resourceUri, null, store);
+		final var handler = new SessionHandler(resourceUri, () -> config, store);
 		final var secretKey = EphemeralKeys.secret("AES", 256);
 		final var cookie = new HttpCookie(IdGenerator.generateId(), IuText.base64Url(secretKey));
 		handler.remove(IuIterable.iter(cookie));
@@ -234,12 +316,21 @@ public class SessionHandlerTest {
 	@Test
 	void testRemoveCorrupt() {
 		final var resourceUri = URI.create(IdGenerator.generateId());
+		final var config = configuration();
 		final var store = mock(IuDataStore.class);
-		final var handler = new SessionHandler(resourceUri, null, store);
-		final var cookie = new HttpCookie(handler.getSessionCookieName(), "!@#$%^");
+		final var handler = new SessionHandler(resourceUri, () -> config, store);
+		final var cookie = new HttpCookie(handler.getSessionCookieName(config), "!@#$%^");
 		IuTestLogger.expect(SessionHandler.class.getName(), Level.INFO, "Invalid session cookie value",
 				IllegalArgumentException.class);
 		handler.remove(IuIterable.iter(cookie));
+	}
+
+	private static IuSessionConfiguration configuration() {
+		final var configuration = mock(IuSessionConfiguration.class, CALLS_REAL_METHODS);
+		final var jwk = mock(WebKey.class);
+		when(jwk.getKeyId()).thenReturn(IdGenerator.generateId());
+		when(configuration.getJwk()).thenReturn(jwk);
+		return configuration;
 	}
 
 }

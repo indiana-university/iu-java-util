@@ -63,6 +63,17 @@ public class IuLogHandler extends Handler implements AutoCloseable {
 	private static volatile int c = 0;
 
 	/**
+	 * Largest accepted {@code iu.logging.file.nLimit}.
+	 *
+	 * <p>
+	 * {@link LogFilePublisher#rotate()} visits every backup slot up to the limit on
+	 * each rotation, holding the cross-process file lock, so the limit must stay
+	 * small enough for that loop to finish promptly.
+	 * </p>
+	 */
+	static final int MAX_FILE_N_LIMIT = 1000;
+
+	/**
 	 * Key type for use with {@link IuLogHandler#filePublishers}.
 	 */
 	static class FilePublisherKey {
@@ -120,14 +131,10 @@ public class IuLogHandler extends Handler implements AutoCloseable {
 		private final LogFilePublisher error;
 		private final Map<String, LogFilePublisher> trace;
 
-		private LogFilePublishers(Path logPath, String endpoint, String application, String environment) {
+		private LogFilePublishers(Path logPath, String endpoint, String application, String environment, long maxSize,
+				int nLimit) {
 			final Path path = resolvePath(logPath, endpoint, environment);
 			IuException.unchecked(() -> Files.createDirectories(path));
-
-			final var maxSize = Long.parseLong(Objects
-					.requireNonNullElse(IuRuntimeEnvironment.envOptional("iu.logging.file.maxSize"), "10485760"));
-			final var nLimit = Integer.parseInt(
-					Objects.requireNonNullElse(IuRuntimeEnvironment.envOptional("iu.logging.file.nLimit"), "10"));
 
 			debug = new LogFilePublisher(path.resolve(filename(application, "debug")), maxSize, nLimit);
 			info = new LogFilePublisher(path.resolve(filename(application, "info")), maxSize, nLimit);
@@ -154,6 +161,8 @@ public class IuLogHandler extends Handler implements AutoCloseable {
 	private final Map<FilePublisherKey, LogFilePublishers> filePublishers = new ConcurrentHashMap<>();
 
 	private final int maxEvents;
+	private final long fileMaxSize;
+	private final int fileNLimit;
 	private final Duration eventTtl;
 	private final Duration closeWait;
 	private final Thread purge;
@@ -171,6 +180,19 @@ public class IuLogHandler extends Handler implements AutoCloseable {
 		maxEvents = env("iu.logging.maxEvents", 100000, Integer::parseInt);
 		eventTtl = env("iu.logging.eventTtl", Duration.ofDays(1L), Duration::parse);
 		closeWait = env("iu.logging.closeWait", Duration.ofSeconds(15L), Duration::parse);
+
+		// bounded rather than parsed, and read here rather than with the publishers they
+		// configure. A nLimit of zero makes LogFilePublisher.rotate() a no-op and a
+		// maxSize of zero leaves its output buffer no room, either of which wedges
+		// LogFilePublisher.flush() rotating and retrying forever against a file that
+		// never comes back under the limit -- and it spins that way holding the
+		// cross-process file lock, timing out every other process sharing the folder.
+		// Reading them before any thread starts reports a bad value to whoever
+		// constructed the handler, instead of killing the file task on its first flush
+		fileMaxSize = IuRuntimeEnvironment.longBound("iu.logging.file.maxSize", 10485760L);
+		// and an nLimit above MAX_FILE_N_LIMIT is refused, since rotate() walks every
+		// slot up to it on each rotation
+		fileNLimit = IuRuntimeEnvironment.bound("iu.logging.file.nLimit", 10, MAX_FILE_N_LIMIT);
 
 		purge = new Thread(this::purgeTask, "iu-java-logging-purge/" + c);
 		purge.setDaemon(true);
@@ -194,11 +216,9 @@ public class IuLogHandler extends Handler implements AutoCloseable {
 	};
 
 	private static <T> T env(String name, T defaultValue, Function<String, T> convert) {
-		final var value = IuRuntimeEnvironment.envOptional(name);
-		if (value == null)
-			return defaultValue;
-		else
-			return convert.apply(value);
+		// requireNonNullElse is not usable here: iu.logging.file.path has a null default
+		final var value = IuRuntimeEnvironment.envOptional(name, convert);
+		return value == null ? defaultValue : value;
 	}
 
 	/**
@@ -221,7 +241,7 @@ public class IuLogHandler extends Handler implements AutoCloseable {
 		}
 
 		subject.subscribe().stream().filter(a -> a.getLevel().intValue() >= level.intValue())
-				.forEach(event -> System.out.println(event.export()));
+				.forEach(event -> event.export(System.out));
 
 		synchronized (this) {
 			consoleTaskActive = false;
@@ -247,7 +267,7 @@ public class IuLogHandler extends Handler implements AutoCloseable {
 			final var key = new FilePublisherKey(endpoint, application, environment);
 
 			final var publishers = filePublishers.computeIfAbsent(key,
-					a -> new LogFilePublishers(logPath, endpoint, application, environment));
+					a -> new LogFilePublishers(logPath, endpoint, application, environment, fileMaxSize, fileNLimit));
 
 			final var level = event.getLevel();
 			final var formatted = event.format();
@@ -333,7 +353,7 @@ public class IuLogHandler extends Handler implements AutoCloseable {
 			var total = 0;
 			for (final var countByLevelEntry : countByLevel.entrySet()) {
 				total += countByLevelEntry.getValue();
-				if (total <= maxEvents - toPurge)
+				if (total <= maxEvents)
 					level = countByLevelEntry.getKey();
 			}
 		}
@@ -355,7 +375,10 @@ public class IuLogHandler extends Handler implements AutoCloseable {
 			return;
 
 		final var event = new IuLogEvent(record);
-		ProcessLogger.trace(() -> event.getMessage());
+		// ProcessLogger already records its own lifecycle messages. Capturing them
+		// here would feed those records back into the active trace.
+		if (!ProcessLogger.class.getName().equals(record.getLoggerName()))
+			ProcessLogger.trace(() -> event.getMessage());
 		logEvents.offer(event);
 		subject.accept(event);
 

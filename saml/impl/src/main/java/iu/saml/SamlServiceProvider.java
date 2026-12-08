@@ -162,7 +162,7 @@ public final class SamlServiceProvider implements IuSamlServiceProvider {
 	 * @param config         SP metadata configuration supplier
 	 * @param sessionHandler Session handler
 	 */
-	SamlServiceProvider(Supplier<IuSamlServiceProviderMetadata> config, IuSessionHandler sessionHandler) {
+	public SamlServiceProvider(Supplier<IuSamlServiceProviderMetadata> config, IuSessionHandler sessionHandler) {
 		this.config = config;
 		this.sessionHandler = sessionHandler;
 	}
@@ -343,6 +343,26 @@ public final class SamlServiceProvider implements IuSamlServiceProvider {
 		}
 	}
 
+	/**
+	 * Determines whether a URI host names the local machine.
+	 *
+	 * <p>
+	 * Only {@code localhost} and loopback IP literals qualify; no name is
+	 * resolved.
+	 * </p>
+	 *
+	 * @param host URI host, as returned by {@link URI#getHost()}
+	 * @return true if host is {@code localhost}, an IPv4 address in
+	 *         {@code 127.0.0.0/8}, or the IPv6 loopback address; else false
+	 */
+	static boolean isLoopback(String host) {
+		return host != null //
+				&& ("localhost".equalsIgnoreCase(host) //
+						|| host.matches("127(\\.\\d{1,3}){3}") //
+						|| "[::1]".equals(host) //
+						|| "[0:0:0:0:0:0:0:1]".equals(host));
+	}
+
 	@Override
 	public String metadata() {
 		return getServiceProviderMetadata(config.get());
@@ -352,6 +372,14 @@ public final class SamlServiceProvider implements IuSamlServiceProvider {
 	public IuStatefulRedirect initRequest(URI postUri, URI returnUri) {
 		Objects.requireNonNull(returnUri, "Missing returnUri");
 		Objects.requireNonNull(postUri, "Missing postUri");
+
+		// The IdP posts cross-site, so the pre-authentication session cookie is
+		// SameSite=None, which browsers only accept with Secure: over https, or
+		// from a loopback host for local development.
+		if (!"https".equals(postUri.getScheme()) //
+				&& !isLoopback(postUri.getHost()))
+			throw new IllegalStateException(
+					"postUri must use https, unless the host is localhost or loopback: " + postUri);
 
 		final var config = this.config.get();
 		final var sessionId = IdGenerator.generateId();
@@ -407,7 +435,10 @@ public final class SamlServiceProvider implements IuSamlServiceProvider {
 		detail.setSessionId(sessionId);
 		detail.setPostUri(postUri);
 		detail.setReturnUri(returnUri);
-		session.setStrict(false);
+
+		// The IdP posts the SAML response from a different site.
+		session.setSameSite("None");
+
 		final var setCookie = sessionHandler.store(session);
 
 		return new IuStatefulRedirect() {
@@ -429,7 +460,16 @@ public final class SamlServiceProvider implements IuSamlServiceProvider {
 		final var config = this.config.get();
 		final var metadata = getMetadataResolver(config);
 
-		final var session = sessionHandler.activate(requestAttributes.getCookies());
+		final var cookies = requestAttributes.getCookies();
+		final var session = sessionHandler.activate(cookies);
+		if (session == null)
+			throw new IllegalStateException("Missing, expired, or already used SAML pre-authentication session");
+
+		// One response per request: the pre-authentication session is consumed
+		// whether or not the response is valid, so replaying the same POST with
+		// the same cookie can't mint another session.
+		sessionHandler.remove(cookies);
+
 		final var preAuth = session.getDetail(SamlPreAuthentication.class);
 		session.clearDetail(SamlPreAuthentication.class);
 
@@ -460,7 +500,15 @@ public final class SamlServiceProvider implements IuSamlServiceProvider {
 					}
 				}, "Invalid SAMLResponse");
 
-				final var entityId = response.getIssuer().getValue();
+				// The Response Issuer selects the keys its signature is verified with,
+				// so it must name a configured IdP before any trust is established:
+				// any other entity in loaded metadata (e.g., a federation aggregate)
+				// would otherwise be able to vouch for assertions.
+				final var entityId = IuObject.require( //
+						Objects.requireNonNull(IuObject.convert(response.getIssuer(), Issuer::getValue),
+								"Missing SAML Response Issuer"), //
+						issuer -> IuIterable.contains(config.getIdentityProviderEntityIds(), issuer), //
+						"SAML Response Issuer is not a configured identity provider");
 				LOG.fine(() -> "SAML2 authentication response\nEntity ID: " + entityId + "\nPOST URL: "
 						+ postUri.toString() + "\n" + XmlDomUtil.getContent(response.getDOM()));
 
@@ -483,6 +531,9 @@ public final class SamlServiceProvider implements IuSamlServiceProvider {
 			postAuth.setInvalid(true);
 		}
 
+		// The authenticated session no longer needs to accept cross-site POSTs.
+		session.setSameSite("Lax");
+
 		final var setCookie = sessionHandler.store(session);
 		return new IuStatefulRedirect() {
 			@Override
@@ -499,9 +550,11 @@ public final class SamlServiceProvider implements IuSamlServiceProvider {
 
 	@Override
 	public IuSamlPrincipal getPrincipalIdentity(IuRequestAttributes requestAttributes) {
-		return SamlPrincipal.from(Objects
-				.requireNonNull(sessionHandler.activate(requestAttributes.getCookies()), "missing or expired session")
-				.getDetail(SamlPostAuthentication.class));
+		final var session = sessionHandler.activate(requestAttributes.getCookies());
+		if (session == null)
+			return null;
+
+		return SamlPrincipal.from(session.getDetail(SamlPostAuthentication.class));
 	}
 
 }

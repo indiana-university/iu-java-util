@@ -80,7 +80,8 @@ public class SessionHandler implements IuSessionHandler {
 
 	@Override
 	public IuSession activate(Iterable<HttpCookie> cookies) {
-		final var cookieName = getSessionCookieName();
+		final var config = configuration.get();
+		final var cookieName = getSessionCookieName(config);
 
 		String activatedSession = null;
 		byte[] secretKey = null;
@@ -105,8 +106,14 @@ public class SessionHandler implements IuSessionHandler {
 		if (activatedSession == null)
 			return null;
 
-		return new Session(resourceUri, activatedSession, WebKey.builder(WebKey.Type.RAW).key(secretKey).build(),
-				configuration.get());
+		try {
+			return new Session(resourceUri, activatedSession, WebKey.builder(WebKey.Type.RAW).key(secretKey).build(),
+					config);
+		} catch (Throwable e) {
+			LOG.log(Level.INFO, "Purging invalid session", e);
+			dataStore.put(hashKey(secretKey), null);
+			return null;
+		}
 	}
 
 	@Override
@@ -119,7 +126,7 @@ public class SessionHandler implements IuSessionHandler {
 		dataStore.put(hashKey(secretKey.getKey()), IuText.utf8(s.tokenize(secretKey, config)), config.getInactiveTtl());
 
 		final var cookieBuilder = new StringBuilder();
-		cookieBuilder.append(getSessionCookieName());
+		cookieBuilder.append(getSessionCookieName(config));
 		cookieBuilder.append('=');
 		cookieBuilder.append(IuText.base64Url(secretKey.getKey()));
 		cookieBuilder.append("; Path=");
@@ -130,20 +137,23 @@ public class SessionHandler implements IuSessionHandler {
 		else
 			cookieBuilder.append(path);
 
-		if (IuObject.equals(resourceUri.getScheme(), "https"))
+		// browsers reject SameSite=None without Secure
+		final var sameSite = s.getSameSite();
+		if (IuObject.equals(resourceUri.getScheme(), "https") //
+				|| "None".equals(sameSite))
 			cookieBuilder.append("; Secure");
 
 		cookieBuilder.append("; HttpOnly");
 
-		if (s.isStrict())
-			cookieBuilder.append("; SameSite=Strict");
+		if (sameSite != null)
+			cookieBuilder.append("; SameSite=" + sameSite);
 		return cookieBuilder.toString();
 	}
 
 	@Override
 	public void remove(Iterable<HttpCookie> cookies) {
 		if (cookies != null) {
-			final var cookieName = getSessionCookieName();
+			final var cookieName = getSessionCookieName(configuration.get());
 			for (final var cookie : cookies)
 				if (cookie.getName().equals(cookieName))
 					try {
@@ -167,9 +177,11 @@ public class SessionHandler implements IuSessionHandler {
 	/**
 	 * Gets the session cookie name for a protected resource URI
 	 * 
+	 * @param config resolved configuration
 	 * @return session cookie name
 	 */
-	String getSessionCookieName() {
-		return "iu-sk_" + IuText.base64Url(IuDigest.sha256(IuText.utf8(resourceUri.toString())));
+	String getSessionCookieName(IuSessionConfiguration config) {
+		final var seed = resourceUri + config.getJwk().getKeyId();
+		return "iu-sk_" + IuText.base64Url(IuDigest.sha256(IuText.utf8(seed)));
 	}
 }

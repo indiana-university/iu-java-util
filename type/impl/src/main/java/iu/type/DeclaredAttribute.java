@@ -47,4 +47,41 @@ interface DeclaredAttribute<D, T> extends IuAttribute<D, T> {
 	@Override
 	TypeFacade<?, T> type();
 
+	/**
+	 * Gets the attribute value without interceptors, for container use such as
+	 * resource injection.
+	 *
+	 * @param o object
+	 * @return attribute value
+	 * @see MethodFacade#invoke(Object, Object...)
+	 */
+	T getDirect(Object o);
+
+	/**
+	 * Sets the attribute value without interceptors, for container use such as
+	 * resource injection.
+	 *
+	 * @param o     object
+	 * @param value attribute value
+	 * @see MethodFacade#invoke(Object, Object...)
+	 */
+	void setDirect(Object o, T value);
+
+	/**
+	 * Determines if instances of a class override the method that writes this
+	 * attribute.
+	 *
+	 * <p>
+	 * Per the Jakarta EE platform rules for injection, a setter annotated with
+	 * {@code @Resource} is not injected into an instance whose class overrides it,
+	 * whether or not the override is annotated.
+	 * </p>
+	 *
+	 * @param instanceClass runtime class of an instance
+	 * @return true if the attribute is a property with a write method that
+	 *         {@code instanceClass} overrides; always false for a field
+	 * @see TypeUtils#isOverridden(java.lang.reflect.Method, Class)
+	 */
+	boolean isWriteOverridden(Class<?> instanceClass);
+
 }

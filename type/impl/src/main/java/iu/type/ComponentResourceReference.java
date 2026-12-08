@@ -37,7 +37,6 @@ import java.util.WeakHashMap;
 
 import edu.iu.IuVisitor;
 import edu.iu.type.InstanceReference;
-import edu.iu.type.IuAttribute;
 import edu.iu.type.IuProperty;
 import edu.iu.type.IuResource;
 import edu.iu.type.IuResourceReference;
@@ -46,7 +45,17 @@ import jakarta.annotation.Resource;
 
 /**
  * Implementation of {@link IuResource};
- * 
+ *
+ * <p>
+ * Injection reads and writes the attribute
+ * {@link DeclaredAttribute#setDirect(Object, Object) directly}: it is a
+ * container operation, not a business method invocation, so interceptors don't
+ * apply. An instance whose class overrides a {@literal @}Resource setter is
+ * not injected through this reference, per the Jakarta EE platform rules for
+ * injection; if the override is itself annotated, the overriding class has its
+ * own reference.
+ * </p>
+ *
  * @param <R> referrer type
  * @param <T> resource type
  */
@@ -54,22 +63,43 @@ class ComponentResourceReference<R, T> implements IuResourceReference<R, T>, Ins
 
 	private final String name;
 	private final TypeTemplate<?, T> type;
-	private final IuAttribute<R, ? super T> attribute;
+	private final TypeTemplate<?, R> referrerType;
+	private final DeclaredAttribute<? super R, ? super T> attribute;
 	private final Map<R, Optional<T>> unboundValues = new WeakHashMap<>();
 	private final IuVisitor<R> visitor = new IuVisitor<>();
 	private volatile IuResource<T> boundResource;
 
 	/**
-	 * Constructor.
-	 * 
+	 * Constructor for a reference that applies to all instances of the type that
+	 * declares the attribute.
+	 *
 	 * @param attribute facade for the attribute backing the resource
 	 * @param resource  resource annotation associated with the attribute
 	 */
-	@SuppressWarnings("unchecked")
 	ComponentResourceReference(DeclaredAttribute<R, ? super T> attribute, Resource resource) {
-		this.attribute = attribute;
+		this(attribute.declaringType().template, attribute, resource);
+	}
 
-		attribute.declaringType().template.subscribe(this);
+	/**
+	 * Constructor.
+	 *
+	 * <p>
+	 * The reference {@link TypeTemplate#subscribe(edu.iu.type.InstanceReference)
+	 * subscribes} to the referrer type, so applies to instances of that type and
+	 * all of its subtypes.
+	 * </p>
+	 *
+	 * @param referrerType type of the instances the reference applies to; the
+	 *                     attribute's declaring type, or a subtype that inherits
+	 *                     the attribute
+	 * @param attribute    facade for the attribute backing the resource
+	 * @param resource     resource annotation associated with the attribute
+	 */
+	@SuppressWarnings("unchecked")
+	ComponentResourceReference(TypeTemplate<?, R> referrerType, DeclaredAttribute<? super R, ? super T> attribute,
+			Resource resource) {
+		this.referrerType = referrerType;
+		this.attribute = attribute;
 
 		if (resource == null)
 			throw new IllegalArgumentException("Missing @Resource: " + attribute);
@@ -90,6 +120,8 @@ class ComponentResourceReference<R, T> implements IuResourceReference<R, T>, Ins
 			throw new IllegalArgumentException("attribute " + attribute + " is not assignable from " + type);
 
 		this.type = type;
+
+		referrerType.subscribe(this);
 	}
 
 	@Override
@@ -104,7 +136,7 @@ class ComponentResourceReference<R, T> implements IuResourceReference<R, T>, Ins
 
 	@Override
 	public IuType<?, R> referrerType() {
-		return attribute.declaringType();
+		return referrerType;
 	}
 
 	@Override
@@ -132,7 +164,7 @@ class ComponentResourceReference<R, T> implements IuResourceReference<R, T>, Ins
 				else
 					resourceValue = boundResource.get();
 
-				attribute.set(referrer, resourceValue);
+				attribute.setDirect(referrer, resourceValue);
 			}
 			return null;
 		});
@@ -140,22 +172,23 @@ class ComponentResourceReference<R, T> implements IuResourceReference<R, T>, Ins
 
 	@Override
 	public synchronized void accept(R referrer) {
-		if (visitor.visit(r -> r == referrer ? Optional.empty() : null) != null)
+		if (visitor.visit(r -> r == referrer ? Optional.empty() : null) != null //
+				|| attribute.isWriteOverridden(referrer.getClass()))
 			return;
 
 		if (!(attribute instanceof IuProperty property) //
 				|| property.canRead())
-			unboundValues.put(referrer, Optional.ofNullable(type.autoboxClass().cast(attribute.get(referrer))));
+			unboundValues.put(referrer, Optional.ofNullable(type.autoboxClass().cast(attribute.getDirect(referrer))));
 
 		if (boundResource != null)
-			attribute.set(referrer, boundResource.get());
+			attribute.setDirect(referrer, boundResource.get());
 
 		visitor.accept(referrer);
 	}
 
 	@Override
 	public T value(R referrer) {
-		return type.autoboxClass().cast(attribute.get(referrer));
+		return type.autoboxClass().cast(attribute.getDirect(referrer));
 	}
 
 	@Override
@@ -166,7 +199,7 @@ class ComponentResourceReference<R, T> implements IuResourceReference<R, T>, Ins
 		visitor.clear(referrer);
 
 		if (unboundValues.containsKey(referrer))
-			attribute.set(referrer, unboundValues.remove(referrer).orElse(null));
+			attribute.setDirect(referrer, unboundValues.remove(referrer).orElse(null));
 	}
 
 	@Override

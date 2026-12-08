@@ -31,6 +31,7 @@
  */
 package iu.oidc.client;
 
+import java.io.IOException;
 import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
@@ -40,10 +41,8 @@ import java.util.Objects;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
-import edu.iu.IuException;
 import edu.iu.client.IuHttp;
-import edu.iu.client.IuJsonAdapter;
-import edu.iu.client.IuJsonPropertyNameFormat;
+import edu.iu.jwt.WebToken;
 import edu.iu.oidc.IuOidcProviderMetadata;
 import iu.oidc.client.config.IuOidcProvider;
 
@@ -66,8 +65,10 @@ public final class OidcProviders {
 	 * 
 	 * @param config {@link IuOidcProvider} provider configuration
 	 * @return {@link IuOidcProviderMetadata}
+	 * @throws IOException if an error occurs reading metadata from the provider
+	 *                     before the cache is populated
 	 */
-	public static IuOidcProviderMetadata getMetadata(IuOidcProvider config) {
+	public static IuOidcProviderMetadata getMetadata(IuOidcProvider config) throws IOException {
 		final var metadata = config.getMetadata();
 		if (metadata != null)
 			return metadata;
@@ -86,15 +87,14 @@ public final class OidcProviders {
 		if (cached.lastUpdate == null //
 				|| Duration.between(cached.lastUpdate, Instant.now()).compareTo(config.getMetadataTtl()) > 0)
 			try {
-				final var adapter = IuJsonAdapter.adapt(IuOidcProviderMetadata.class,
-						IuJsonPropertyNameFormat.LOWER_CASE_WITH_UNDERSCORES);
-
-				cached.instance = adapter.fromJson(IuHttp.get(config.getMetadataUri(), IuHttp.READ_JSON_OBJECT));
+				cached.instance = WebToken.jsonb().fromJson(
+						IuHttp.get(config.getMetadataUri(), IuHttp.READ_JSON_OBJECT).toString(),
+						IuOidcProviderMetadata.class);
 
 				cached.lastUpdate = Instant.now();
 			} catch (Throwable e) {
 				if (cached.instance == null)
-					throw IuException.unchecked(e);
+					throw e;
 				else
 					LOG.log(Level.INFO, e, () -> "OIDC provider metadata lookup failure " + config.getMetadataUri()
 							+ "; using last good version");
