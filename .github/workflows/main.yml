@@ -71,6 +71,9 @@ jobs:
           GITCONFIG: ${{ secrets.GITCONFIG }}
         run: printf '%s' "$GITCONFIG" > /tmp/.gitconfig
 
+      - name: Clean workspace
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
       - name: Clone GitHub repository
         uses: actions/checkout@v7
         with:
