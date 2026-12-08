@@ -38,7 +38,7 @@ IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 	<parent>
 		<groupId>edu.iu.util</groupId>
 		<artifactId>iu-java-crypt-parent</artifactId>
-		<version>7.1.1</version>
+		<version>7.1.2-SNAPSHOT</version>
 	</parent>
 
 	<artifactId>iu-java-crypt</artifactId>
