@@ -40,6 +40,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertIterableEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -449,12 +450,18 @@ public class OidcTokenEndpointTest {
 	}
 
 	@Test
-	void testAnUnregisteredClientIsRefusedTheSameWayADisabledOneIs() {
-		// a source that refuses, one that answers nothing, a disabled registration,
-		// and one registering no endpoint all read the same from outside
-		doThrow(new IuOutOfServiceException("down")).when(clients).client(CLIENT_ID);
-		assertError("invalid_client", "Unregistered client_id", 401, request("client_credentials"));
+	void testAClientSourceThatFailsIsAServerError() {
+		// a failure to read the registration says nothing about the client
+		final var failure = new IuOutOfServiceException("down");
+		doThrow(failure).when(clients).client(CLIENT_ID);
+		final var request = request("client_credentials");
+		assertSame(failure, assertThrows(IuOutOfServiceException.class, () -> endpoint.token(request)));
+	}
 
+	@Test
+	void testAnUnregisteredClientIsRefusedTheSameWayADisabledOneIs() {
+		// a source that answers nothing, a disabled registration, and one
+		// registering no endpoint all read the same from outside
 		doReturn(null).when(clients).client(CLIENT_ID);
 		assertError("invalid_client", "Unregistered client_id", 401, request("client_credentials"));
 

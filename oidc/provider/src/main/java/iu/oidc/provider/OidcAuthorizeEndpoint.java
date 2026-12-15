@@ -210,7 +210,9 @@ public class OidcAuthorizeEndpoint {
 	 * @throws Exception if the authentication provider throws while establishing
 	 *                   the authenticated principal; the exception propagates
 	 *                   unchanged so the caller can handle provider-specific
-	 *                   login details
+	 *                   login details. Likewise if the client source fails to
+	 *                   read the registration, which is a server error rather
+	 *                   than a refusal
 	 */
 	public OidcAuthorizeResult authorize(OidcAuthorizeRequest request) throws Exception {
 		// The return target carries no parameters, so their absence is what marks a
@@ -256,22 +258,22 @@ public class OidcAuthorizeEndpoint {
 	}
 
 	/**
-	 * Reads one relying party's registration, treating a source that refuses and
-	 * one that answers nothing the same way.
+	 * Reads one relying party's registration.
+	 *
+	 * <p>
+	 * A source that answers nothing is refusing the client. One that throws failed
+	 * to read it, which is no answer about the client: the failure propagates as
+	 * the server error it is.
+	 * </p>
 	 *
 	 * @param clientId requested {@code client_id}
 	 * @return registration
 	 * @throws IuBadRequestException if the client is not registered
+	 * @throws RuntimeException      if the client source fails to read the
+	 *                               registration
 	 */
 	private IuOidcClientConfiguration client(String clientId) {
-		final IuOidcClientConfiguration client;
-		try {
-			client = reference.getClientSource().client(clientId);
-		} catch (Exception e) {
-			LOG.log(Level.INFO, e, () -> "authorize-deny:unregistered-client:" + clientId);
-			throw deny("invalid_client", "Unregistered client_id");
-		}
-
+		final var client = reference.getClientSource().client(clientId);
 		if (client == null) {
 			LOG.info(() -> "authorize-deny:unregistered-client:" + clientId);
 			throw deny("invalid_client", "Unregistered client_id");

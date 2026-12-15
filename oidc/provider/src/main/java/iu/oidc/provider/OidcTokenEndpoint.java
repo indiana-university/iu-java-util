@@ -317,6 +317,9 @@ public class OidcTokenEndpoint {
 	 * @param request incoming request
 	 * @return what the request came to; an {@link OidcTokenResult.Error} rather
 	 *         than an exception, since a client parses the refusal
+	 * @throws RuntimeException if the client source fails to read the
+	 *                          registration, which is a server error rather than
+	 *                          a refusal
 	 */
 	public OidcTokenResult token(OidcTokenRequest request) {
 		try {
@@ -608,16 +611,21 @@ public class OidcTokenEndpoint {
 	 * @param clientId       client ID the request named
 	 * @param credential     credential presented, or {@code null}
 	 * @return endpoint that authenticated, and how
-	 * @throws TokenError if the client is unregistered, disabled, or nothing
-	 *                    verifies, or if no endpoint registers every requested
-	 *                    resource
+	 * @throws TokenError       if the client is unregistered, disabled, or
+	 *                          nothing verifies, or if no endpoint registers
+	 *                          every requested resource
+	 * @throws RuntimeException if the client source fails to read the
+	 *                          registration
 	 */
 	private Authenticated authenticate(URI providerIssuer, Set<String> resources, String redirectUri,
 			String clientId, ClientAuthenticator.Credential credential) {
+		// a source that fails to read the registration has said nothing about the
+		// client, so its failure propagates as the server error it is
+		final var registration = reference.getClientSource().client(clientId);
+
 		final Iterable<? extends IuOidcClientEndpoint> endpoints;
 		try {
-			final var client = Objects.requireNonNull(reference.getClientSource().client(clientId),
-					"Unregistered client");
+			final var client = Objects.requireNonNull(registration, "Unregistered client");
 
 			// answered the same as an unregistered client, so a disabled
 			// registration isn't distinguishable from one that never existed
