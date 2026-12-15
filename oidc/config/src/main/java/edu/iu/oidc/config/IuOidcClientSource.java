@@ -56,16 +56,31 @@ public interface IuOidcClientSource {
 	 * Gets one relying party's registration.
 	 *
 	 * <p>
-	 * An unregistered client is one with nothing to read. An implementation may
-	 * answer {@code null} or throw; an endpoint treats the two the same way, as a
-	 * refusal indistinguishable from a client that never existed. A failure
-	 * <em>should not</em> be cached, so a client registered a moment ago costs a
-	 * fresh lookup rather than being refused until a cache expires.
+	 * An unregistered client is one with nothing to read, and an implementation
+	 * answers {@code null} for it. An endpoint refuses it as it does a disabled
+	 * registration, indistinguishably from a client that never existed.
+	 * </p>
+	 *
+	 * <p>
+	 * An exception is a failure to read, not an answer: the store is unreachable,
+	 * misconfigured, or holds a registration that can't be read. An endpoint lets
+	 * it propagate, to be answered and logged as the server error it is, since
+	 * calling it a client error would tell a registered client its registration is
+	 * invalid, and hide the failure from whoever watches for server errors. It
+	 * says nothing about which clients are registered, since it fails the same way
+	 * for every {@code client_id}.
+	 * </p>
+	 *
+	 * <p>
+	 * Neither <em>should</em> be cached, so a client registered a moment ago, or a
+	 * store just repaired, costs a fresh lookup rather than being refused until a
+	 * cache expires.
 	 * </p>
 	 *
 	 * @param clientId requested {@code client_id}
 	 * @return registration, or {@code null} if no client is registered under that
 	 *         ID
+	 * @throws RuntimeException if the registration can't be read
 	 */
 	IuOidcClientConfiguration client(String clientId);
 

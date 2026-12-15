@@ -411,13 +411,14 @@ public class OidcAuthorizeEndpointTest {
 	}
 
 	@Test
-	void testAClientSourceThatRefusesReadsAsUnregistered() {
-		when(clients.client(CLIENT_ID)).thenThrow(new IllegalStateException("no such secret"));
+	void testAClientSourceThatFailsIsAServerError() {
+		// a failure to read the registration says nothing about the client
+		final var failure = new IllegalStateException("missing encryption key");
+		when(clients.client(CLIENT_ID)).thenThrow(failure);
 
 		final var request = request();
 		final var principal = unauthenticated();
-		assertEquals("invalid_client; Unregistered client_id",
-				assertThrows(IuBadRequestException.class, () -> authorize(request, principal)).getMessage());
+		assertSame(failure, assertThrows(IllegalStateException.class, () -> authorize(request, principal)));
 	}
 
 	@Test
